@@ -356,6 +356,21 @@ impl Hub {
             item["name"].as_str().unwrap_or(requested).to_owned(),
         ))
     }
+    fn seat_open(v: &Value, reserve: f64) -> bool {
+        v["online"] == true && v["left"].as_f64().is_none_or(|n| n > reserve)
+    }
+    // Prefer Codex while it is online and not known to be under the reserve line.
+    // Unknown Codex quota stays with Codex. Grok is the controller only as fallback.
+    fn controller(&self) -> &'static str {
+        let reserve = self.config.reserve as f64;
+        if Self::seat_open(&self.info("codex"), reserve) {
+            "codex"
+        } else if self.info("grok")["online"] == true {
+            "grok"
+        } else {
+            "codex"
+        }
+    }
     fn auto(&self, engineering: bool) -> Option<&'static str> {
         let job = Job {
             worker: "auto".into(),
@@ -387,7 +402,7 @@ impl Hub {
         "elapsed":r.get::<_,i64>(7)?,"tokens":r.get::<_,Option<i64>>(8)?,"model":r.get::<_,Option<String>>(9)?,"label":r.get::<_,Option<String>>(10)?,"effort":r.get::<_,Option<String>>(11)?,
         "verdict":r.get::<_,Option<String>>(12)?,"reviewer":r.get::<_,Option<String>>(13)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(
-            json!({"providers":p,"auto":self.auto(false),"engineeringAuto":self.auto(true),"engineeringReady":providers::engineering_ready(),"config":self.config,"busy":self.busy,"syncing":self.syncing,"costs":self.costs()?,
+            json!({"providers":p,"controller":self.controller(),"auto":self.auto(false),"engineeringAuto":self.auto(true),"engineeringReady":providers::engineering_ready(),"config":self.config,"busy":self.busy,"syncing":self.syncing,"costs":self.costs()?,
             "updated":self.updated,"today":self.count()?,"jobs":jobs}),
         )
     }
@@ -539,7 +554,8 @@ fn submit(
     }
     let plans: Vec<_> = plans.into_iter().flatten().collect();
     if preview {
-        return Ok(plans.iter().map(|p| p.preview()).collect());
+        let review = origin.strip_prefix("Agent:").unwrap_or(origin);
+        return Ok(plans.iter().map(|p| p.preview(review)).collect());
     }
     let mut replies = vec![];
     let mut work = vec![];
@@ -723,7 +739,7 @@ fn api(hub: Shared, path: &str, body: &str) -> Result<Value> {
             let job: Job = serde_json::from_str(body)?;
             let h = hub.lock().unwrap();
             h.check(&job, false)?;
-            Ok(h.plan(&job, false, &[])?.preview())
+            Ok(h.plan(&job, false, &[])?.preview("Web"))
         }
         "/api/refresh" => {
             refresh(hub);

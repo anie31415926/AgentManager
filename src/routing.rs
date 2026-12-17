@@ -114,10 +114,10 @@ pub struct Plan {
     score: f64,
 }
 impl Plan {
-    pub fn preview(&self) -> Value {
+    pub fn preview(&self, review: &str) -> Value {
         let mut v = json!(self);
         v["sent"] = json!(false);
-        v["review"] = json!("Codex");
+        v["review"] = json!(review);
         v
     }
 }

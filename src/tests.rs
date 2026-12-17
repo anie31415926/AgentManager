@@ -252,6 +252,10 @@ fn codex_feedback_is_independent_and_revision_checked() {
         false
     );
     assert_eq!(
+        ask("grok", "reflect", entry.clone()).unwrap()["reused"],
+        true
+    );
+    assert_eq!(
         ask("codex", "reflect", entry.clone()).unwrap()["reused"],
         true
     );
@@ -277,6 +281,10 @@ fn codex_feedback_is_independent_and_revision_checked() {
         2
     );
     assert!(ask("other", "feedback", json!({})).is_err());
+    assert_eq!(
+        ask("grok", "feedback", json!({})).unwrap()["feedback"][0]["rating"]["fit"],
+        2
+    );
     rate(json!({"action":"retract","id":1,"revision":1})).unwrap();
     assert!(data()["records"][0]["rating"].is_null());
     rate(json!({"action":"delete","id":1,"revision":2})).unwrap();
@@ -571,6 +579,7 @@ fn agent_preview_is_local_and_enforces_rules() {
     };
     let v = ask("preview", json!({"kind":"proof","worker":"doubao"})).unwrap();
     assert_eq!(v["sent"], false);
+    assert_eq!(v["review"], "codex");
     assert_eq!(v["model"], providers::default_model("doubao"));
     assert!(ask("preview", json!({"kind":"design"})).is_err());
     assert!(ask("preview", json!({"kind":"summary","confirm":true})).is_err());
@@ -579,6 +588,63 @@ fn agent_preview_is_local_and_enforces_rules() {
     assert_eq!(hub.lock().unwrap().count().unwrap(), 0);
     hub.lock().unwrap().config.mcp = false;
     assert!(ask("preview", json!({"kind":"proof"})).is_err());
+}
+#[test]
+fn codex_five_hour_window_binds_before_weekly() {
+    let limits = json!({
+        "primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": now() + 3600},
+        "secondary": {"used_percent": 36.0, "window_minutes": 10080, "resets_at": now() + 86400}
+    });
+    let q = providers::binding_quota(&limits).unwrap();
+    assert_eq!(q["left"].as_f64(), Some(0.));
+    assert_eq!(q["windowMinutes"], 300);
+    assert_eq!(q["windows"]["secondary"]["left"].as_f64(), Some(64.));
+    let expired = json!({
+        "primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": now() - 10},
+        "secondary": {"used_percent": 36.0, "window_minutes": 10080, "resets_at": now() + 86400}
+    });
+    assert_eq!(providers::binding_quota(&expired).unwrap()["windowMinutes"], 10080);
+    assert!(providers::binding_quota(&json!({"primary": null, "secondary": null})).is_none());
+}
+#[test]
+fn controller_follows_codex_quota_then_grok() {
+    let mut h = sample();
+    assert_eq!(h.controller(), "codex");
+    h.probes["codex"]["left"] = json!(h.config.reserve as f64);
+    assert_eq!(h.controller(), "grok");
+    h.probes["codex"]["online"] = json!(false);
+    h.probes["grok"]["online"] = json!(false);
+    assert_eq!(h.controller(), "codex");
+    h.probes["grok"]["online"] = json!(true);
+    assert_eq!(h.controller(), "grok");
+    h.probes["codex"]["online"] = json!(true);
+    h.probes["codex"]["left"] = Value::Null;
+    assert_eq!(h.controller(), "codex");
+}
+#[test]
+fn grok_controller_preview_and_worker_home() {
+    let hub = Arc::new(Mutex::new(sample()));
+    let ask = |op: &str, args: Value| {
+        agent::route(hub.clone(), json!({"op":op,"client":"grok","args":args}))
+    };
+    let v = ask("preview", json!({"kind":"summary","worker":"doubao"})).unwrap();
+    assert_eq!(v["sent"], false);
+    assert_eq!(v["review"], "grok");
+    assert_eq!(v["worker"], "doubao");
+    let self_route = ask("preview", json!({"kind":"proof","worker":"grok"})).unwrap();
+    assert_eq!(self_route["worker"], "grok");
+    assert_eq!(self_route["review"], "grok");
+    let dir = env::temp_dir().join(format!(
+        "AIHub-test-grok-home-{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let home = providers::prepare_grok_worker_home(&dir).unwrap();
+    assert!(home.join("config.toml").is_file());
+    let text = fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(text.contains("worker isolation"));
+    assert!(!text.contains("mcp_servers"));
+    let _ = fs::remove_dir_all(dir);
 }
 #[test]
 fn agent_recovery_and_separation() {

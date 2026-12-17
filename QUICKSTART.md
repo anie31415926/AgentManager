@@ -13,7 +13,7 @@
 
 第一行检查已有安装、MCP 和各平台状态，必要时启动管理器，不派单。源码首次运行加 `-Build`（Node.js 22+、稳定版 Rust、Windows C++ 构建工具）。`-InstallCodeBuddy` 可选安装腾讯官方 npm 包。豆包与 Grok 如缺失，需先通过各自官方渠道安装；登录分别运行 `doubao auth login` 和 `grok login`，豆包若不在 PATH 可使用 `& "$env:LOCALAPPDATA\doubao_cli\app\current\doubao.exe" auth login`。由用户在各自的终端或浏览器完成授权，不复制凭据。登录后在工作台同步并重查，CLI 目录可读不代表已登录。
 
-第二行仅在获得目标项目授权后执行。`-Register` 注册本机 Codex MCP，遇到已有不同注册会停止；`-Project` 在指定项目追加带标识的 AGENTS.md 段并安装项目级 Skill，不覆盖同名差异内容、不修改全局 Agent 指令。只注册不安装规则可省略 `-Project`。重启 Codex，在目标项目新会话里检查九个工具。取消主动提示时移除该项目的 ai-hub 标识段和由脚本新增的 Skill 即可。规则只提示 Agent 判断，不保证每次使用。
+第二行仅在获得目标项目授权后执行。`-Register` 分别注册本机 Codex 与 Grok 的 MCP（能接的都接；两者都缺才失败），遇到已有不同注册会停止；`-Project` 在指定项目追加带标识的 AGENTS.md 段并安装项目级 Skill，不覆盖同名差异内容、不修改全局 Agent 指令。只注册不安装规则可省略 `-Project`。重启对应主控 CLI，在目标项目新会话里检查九个工具。主控可选：有 Codex 额度时仍用 Codex；Codex 耗尽、离线或未安装时改用 Grok CLI。取消主动提示时移除该项目的 ai-hub 标识段和由脚本新增的 Skill 即可。规则只提示 Agent 判断，不保证每次使用。
 
 任务完成后独立核验，按实际采用情况调用 `hub_review` 或 `.\AI-Hub.exe --client editor review 17 edited`。可选值为 accepted、edited、rejected、unrated；任务编号及客户端须与提交时一致。预览的 reviews30d 为同一模型、同一任务类型的近 30 天样本，空值表示暂无评价。
 
@@ -25,7 +25,9 @@ WorkBuddy 节点使用官方 CodeBuddy Code CLI，需要 Node.js 22+。运行 `n
 
 ## 本地 Agent
 
+- 主控（可选，Codex 优先）：有 Codex 额度时继续用 Codex 当主控；耗尽或不可用时改用 Grok Build CLI。两者可同时注册，互不覆盖。
 - Codex：已安装 Codex CLI 时，双击 `Connect-Codex.cmd`。它不会覆盖已存在的同名注册；移动目录后先用 `codex mcp get ai-hub` 核对路径，确认是旧注册后才运行 `codex mcp remove ai-hub`，再重新接入。重开 Codex 查看工具。
+- Grok：已安装 Grok CLI 时，双击 `Connect-Grok.cmd`（或 `grok mcp add ai-hub -- AI-Hub.exe --client grok mcp`）。已有同名注册时不会覆盖；核对用 `grok mcp list`，移除用 `grok mcp remove ai-hub`。重开 Grok 查看工具。
 - 其他 MCP 客户端：运行 `.\AI-Hub.exe --client editor mcp-config`，将返回的 ai-hub 条目合并到客户端的 stdio 配置。也可以在「Agent 接入」中复制。给不同客户端使用不同的固定名称。
 - 无 MCP 的 Agent：使用下方 CLI。可把本包的 [SKILL.md](skills/ai-hub/SKILL.md) 交给可信客户端作为调度规则。
 - 无需打开网页。初次调用自动启动本地服务。手动查看用 `Start.cmd`，空闲时用 `Stop.cmd` 停止。

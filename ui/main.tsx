@@ -46,6 +46,9 @@ const names = {
 };
 const ids = Object.keys(names),
   workers = ids.slice(1);
+const leadId = (d) => (d.controller === "grok" ? "grok" : "codex");
+const windowName = (minutes) =>
+  minutes === 300 ? "5 小时" : minutes === 10080 ? "7 天" : "";
 const nav = [
   ["资源总览", LayoutDashboard],
   ["任务记录", History],
@@ -139,7 +142,7 @@ const api = async (path, body = {}) => {
 const Logo = ({ id, size = 24 }) => (
   <img alt="" src={"/" + id + ".svg"} width={size} height={size} />
 );
-function Status({ id, p }) {
+function Status({ id, p, lead = false }) {
   const isOn = p.online,
     label = !p.checked
       ? "检测中"
@@ -147,7 +150,7 @@ function Status({ id, p }) {
         ? id === "workbuddy"
           ? "离线"
           : "未连接"
-        : id === "codex"
+        : lead
           ? "主控"
           : id === "workbuddy"
             ? p.verified
@@ -155,9 +158,7 @@ function Status({ id, p }) {
               : "待验证"
             : "在线";
   return (
-    <span
-      className={"status " + (isOn ? (id === "codex" ? "blue" : "green") : "")}
-    >
+    <span className={"status " + (isOn ? (lead ? "blue" : "green") : "")}>
       <i />
       {label}
     </span>
@@ -219,6 +220,7 @@ function Modal({ title, children, close }) {
 function Stat({ id, d, open }) {
   const p = d.providers[id],
     codex = id === "codex",
+    lead = id === leadId(d),
     quota = p.left != null,
     cap = d.config.caps[id];
   const pct = quota
@@ -231,9 +233,11 @@ function Stat({ id, d, open }) {
       ? "上次剩余额度"
       : p.manual
         ? "手填剩余额度"
-        : p.period === "weekly"
-          ? "本周剩余额度"
-          : "剩余额度"
+        : p.windowMinutes === 300
+          ? "5 小时剩余额度"
+          : p.windowMinutes === 10080 || p.period === "weekly"
+            ? "7 天剩余额度"
+            : "剩余额度"
     : codex
       ? "最近会话 Tokens"
       : "今日派单 / 上限";
@@ -263,10 +267,14 @@ function Stat({ id, d, open }) {
           <Logo id={id} size={28} />
           {names[id]}
         </span>
-        <Status id={id} p={p} />
+        <Status id={id} p={p} lead={lead} />
       </div>
       <div className="defaultLine">
-        {codex ? "方案 · 视觉 · 验收" : modelLabel(d, id)}
+        {lead
+          ? "方案 · 视觉 · 验收"
+          : codex
+            ? "本地会话统计"
+            : modelLabel(d, id)}
       </div>
       <div className="metricLabel">{label}</div>
       <div className="metric">
@@ -306,6 +314,8 @@ function Stat({ id, d, open }) {
   );
 }
 function Circuit({ d, edit, go }) {
+  const lead = leadId(d),
+    online = !!d.providers[lead]?.online;
   return (
     <section className="panel circuit">
       <div className="sectionTitle">
@@ -349,10 +359,13 @@ function Circuit({ d, edit, go }) {
               />
             ))}
           </svg>
-          <button className="node lead" onClick={() => edit("codex")}>
-            <Logo id="codex" size={30} />
+          <button className="node lead" onClick={() => edit(lead)}>
+            <Logo id={lead} size={30} />
             <div>
-              Codex<small>方案与视觉</small>
+              {names[lead]}
+              <small>
+                {!online ? "未连接" : lead === "grok" ? "主控 · 兜底" : "主控"}
+              </small>
             </div>
           </button>
           <button className="core" onClick={go} title="编辑调度策略">
@@ -395,7 +408,7 @@ function Circuit({ d, edit, go }) {
         </span>
         <span>
           <CheckCircle2 />
-          Codex 验收
+          主控验收
         </span>
       </div>
     </section>
@@ -678,15 +691,31 @@ function ModelInfo({ id, d, close, save }) {
     ["最近检查", fmt(p.checked)],
     [
       "职责",
-      id === "codex" ? "方案、视觉、拆解与验收" : "文本与工程候选，不可转派",
+      id === leadId(d)
+        ? "方案、视觉、拆解与验收"
+        : id === "codex"
+          ? "本地用量，当前未担任主控"
+          : "文本与工程候选，不可转派",
     ],
     [
-      "订阅剩余",
+      id === "codex" && windowName(p.windowMinutes)
+        ? windowName(p.windowMinutes) + "剩余"
+        : "订阅剩余",
       p.left == null
         ? "未提供"
         : p.left.toFixed(2) + "%" + (p.manual ? "（手填）" : ""),
     ],
   ];
+  if (id === "codex" && p.windows) {
+    for (const key of ["primary", "secondary"]) {
+      const w = p.windows[key];
+      if (!w || w.minutes === p.windowMinutes) continue;
+      rows.push([
+        windowName(w.minutes) + "剩余",
+        Number(w.left).toFixed(2) + "%",
+      ]);
+    }
+  }
   if (p.reset) rows.push(["额度重置", fmt(p.reset)]);
   if (id === "workbuddy")
     rows.push([
@@ -1303,7 +1332,8 @@ function Costs({ d, save }) {
   );
 }
 function Rules({ d, save }) {
-  const [c, set] = useState(d.config);
+  const [c, set] = useState(d.config),
+    lead = leadId(d);
   useEffect(() => set(d.config), [d.config.version]);
   return (
     <form
@@ -1344,9 +1374,9 @@ function Rules({ d, save }) {
                 </td>
                 {ids.map((to) => (
                   <td key={to}>
-                    {id === to ? (
+                    {id === to || (id === lead && !workers.includes(to)) ? (
                       "—"
-                    ) : id !== "codex" ? (
+                    ) : id !== lead ? (
                       <LockKeyhole size={15} aria-label="禁止" />
                     ) : (
                       <Switch
@@ -1432,7 +1462,7 @@ function Rules({ d, save }) {
         <div className="split">
           方案、视觉与最终验收
           <span className="brand">
-            <LockKeyhole size={15} />仅 Codex
+            <LockKeyhole size={15} />仅 {names[leadId(d)]}
           </span>
         </div>
         <div className="split">
@@ -1785,7 +1815,7 @@ function Composer({ d, close, submitted, report, initial }) {
               onChange={(e) => setSource(e.target.value)}
             />
           </label>
-          {eng && <p className="notice">单文件候选 · 仅归档，待 Codex 复核</p>}
+          {eng && <p className="notice">单文件候选 · 仅归档，待主控复核</p>}
           {ready?.error && (
             <p className="notice warn" role="alert">
               {ready.error}
@@ -2027,7 +2057,7 @@ function ScoreEditor({ record, onSave, close }) {
   }
   const score = ratingScore(r);
   return (
-    <Modal title={removing ? "删除交付记录" : "给 Codex 评分"} close={close}>
+    <Modal title={removing ? "删除交付记录" : "给主控评分"} close={close}>
       {removing ? (
         <>
           <div className="formbody">
@@ -2213,8 +2243,8 @@ function Scores({ d, report, go }) {
       <section className="panel scorePanel">
         <div className="sectionTitle">
           <h2 className="brand">
-            <Logo id="codex" />
-            Codex · 交付评分
+            <Logo id={leadId(d)} />
+            {names[leadId(d)]} · 交付评分
           </h2>
           <select
             aria-label="评分周期"
@@ -2236,7 +2266,7 @@ function Scores({ d, report, go }) {
           <RatingGroup
             records={data.records}
             field="reflection"
-            label="Codex 自评"
+            label="主控自评"
           />
         </div>
         <div className="scoreLegend">
@@ -2249,7 +2279,7 @@ function Scores({ d, report, go }) {
             交付复盘 <em>{data.records.length} 项</em>
           </h2>
           <button className="primary" onClick={() => edit({})}>
-            <Star size={16} />给 Codex 评分
+            <Star size={16} />给主控评分
           </button>
         </div>
         {data.records.length === 0 && (
@@ -2611,6 +2641,7 @@ function Connect({ d, report, go }) {
       2,
     ),
     "codex mcp add ai-hub -- " + exe + " --client '" + client + "' mcp",
+    "grok mcp add ai-hub -- " + exe + " --client '" + client + "' mcp",
     "'" +
       JSON.stringify({ kind, budget }) +
       "' | & " +
@@ -2641,6 +2672,13 @@ function Connect({ d, report, go }) {
             本机 · v{info.version}
           </span>
         </div>
+        <p className="notice">
+          当前主控：{names[leadId(d)]}
+          {leadId(d) === "grok"
+            ? "（Codex 离线或剩余不高于保护线）"
+            : "（Codex 在线且未到保护线）"}
+          。两者可同时注册。
+        </p>
         <label>
           客户端标识
           <input
@@ -2651,15 +2689,21 @@ function Connect({ d, report, go }) {
           />
         </label>
         <div className="modes">
-          {["MCP JSON", "Codex CLI", "PowerShell"].map((label, i) => (
-            <button
-              key={label}
-              className={format === i ? "picked" : ""}
-              onClick={() => setFormat(i)}
-            >
-              {label}
-            </button>
-          ))}
+          {["MCP JSON", "Codex CLI", "Grok CLI", "PowerShell"].map(
+            (label, i) => (
+              <button
+                key={label}
+                className={format === i ? "picked" : ""}
+                onClick={() => {
+                  setFormat(i);
+                  if (i === 1) setClient("codex");
+                  if (i === 2) setClient("grok");
+                }}
+              >
+                {label}
+              </button>
+            ),
+          )}
         </div>
         {valid ? (
           <div className="snippet">
