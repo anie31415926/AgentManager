@@ -13,7 +13,7 @@
 
 第一行检查已有安装、MCP 和各平台状态，必要时启动管理器，不派单。源码首次运行加 `-Build`（Node.js 22+、稳定版 Rust、Windows C++ 构建工具）。`-InstallCodeBuddy` 可选安装腾讯官方 npm 包。豆包与 Grok 如缺失，需先通过各自官方渠道安装；登录分别运行 `doubao auth login` 和 `grok login`，豆包若不在 PATH 可使用 `& "$env:LOCALAPPDATA\doubao_cli\app\current\doubao.exe" auth login`。由用户在各自的终端或浏览器完成授权，不复制凭据。登录后在工作台同步并重查，CLI 目录可读不代表已登录。
 
-第二行仅在获得目标项目授权后执行。`-Register` 注册本机 Codex MCP，遇到已有不同注册会停止；`-Project` 在指定项目追加带标识的 AGENTS.md 段并安装项目级 Skill，不覆盖同名差异内容、不修改全局 Agent 指令。只注册不安装规则可省略 `-Project`。重启 Codex，在目标项目新会话里检查七个工具。取消主动提示时移除该项目的 ai-hub 标识段和由脚本新增的 Skill 即可。规则只提示 Agent 判断，不保证每次使用。
+第二行仅在获得目标项目授权后执行。`-Register` 注册本机 Codex MCP，遇到已有不同注册会停止；`-Project` 在指定项目追加带标识的 AGENTS.md 段并安装项目级 Skill，不覆盖同名差异内容、不修改全局 Agent 指令。只注册不安装规则可省略 `-Project`。重启 Codex，在目标项目新会话里检查九个工具。取消主动提示时移除该项目的 ai-hub 标识段和由脚本新增的 Skill 即可。规则只提示 Agent 判断，不保证每次使用。
 
 任务完成后独立核验，按实际采用情况调用 `hub_review` 或 `.\AI-Hub.exe --client editor review 17 edited`。可选值为 accepted、edited、rejected、unrated；任务编号及客户端须与提交时一致。预览的 reviews30d 为同一模型、同一任务类型的近 30 天样本，空值表示暂无评价。
 
@@ -21,7 +21,7 @@
 
 WorkBuddy 节点使用官方 CodeBuddy Code CLI，需要 Node.js 22+。运行 `npm.cmd install -g @tencent-ai/codebuddy-code`，然后运行 `codebuddy.cmd`，国内账号选择 Chinese Site 登录。使用的是 CLI 单独授权，桌面端登录不能代替。无需启动 8787 服务。
 
-在「模型管理」确认 WorkBuddy 默认模型，用非敏感短文本指定该模型完成首单后，才能参与自动调度。首次验证是实际调用，可能消耗积分。CLI 只提供已上报消耗，可扣通用积分，未提供实时账户余额。
+除显式确认的限免模型外，在「模型管理」确认 WorkBuddy 默认模型，用非敏感短文本指定该模型完成首单后，才能参与自动调度。首次验证是实际调用，可能消耗积分。CLI 只提供已上报消耗，可扣通用积分，未提供实时账户余额。
 
 ## 本地 Agent
 
@@ -43,8 +43,16 @@ WorkBuddy 节点使用官方 CodeBuddy Code CLI，需要 Node.js 22+。运行 `n
 
 ## 任务接续
 
-用 hub_status 查策略，hub_models 查目录，hub_preview 先预览。只有授权才用 hub_dispatch，参数为 kind、source、预览选中的 worker 和 model、可选 effort、唯一 request_id。CLI 的 preview 和 dispatch 都从标准输入接收 UTF-8 JSON。相同客户端和 request_id 只对应第一笔任务，不要复用到不同任务。断开后用 hub_jobs 查最近 20 条、hub_result 查结果，或用 `.\AI-Hub.exe --client editor jobs` 和 `.\AI-Hub.exe --client editor result 17 25`（将 17 换成真实编号）。不自动补发。
+用 hub_status 查策略，hub_models 查目录，hub_preview 先预览。只有授权才用 hub_dispatch，参数为 kind、source、预览选中的 worker、model、budget、policyVersion 及相同的 effort、唯一 request_id。CLI 的 preview 和 dispatch 都从标准输入接收 UTF-8 JSON。相同客户端和 request_id 只对应第一笔任务，不要复用到不同任务。断开后用 hub_jobs 查最近 20 条、hub_result 查结果，或用 `.\AI-Hub.exe --client editor jobs` 和 `.\AI-Hub.exe --client editor result 17 25`（将 17 换成真实编号）。不自动补发。
+
+0.4 起，旧 Agent 需要补齐以上预览字段才能派单。默认经济档，指定 `"budget":"free"` 时没有已核实的限免就停止。只需一个任务不要凑批次。多个独立任务先用 `hub_batch_preview`，例如以下命令只预览，不发送正文：
+
+```powershell
+'{"tasks":[{"kind":"summary"},{"kind":"proof"}]}' | .\AI-Hub.exe --client editor batch-preview
+```
+
+执行用 `hub_batch` 或 CLI 的 `batch`，同样传 tasks 数组。逐条只取预览返回的 kind、worker、model、effort、budget、policyVersion，再补上各自获准的 source 和不同的 request_id。每批最多 3 条、每平台 1 条。先整批校验并登记，再并行执行，实际结果各自独立，不回滚已经发送的任务。重复全部旧编号返回原任务，新旧混合拒绝。失败逐条核对，不自动补发。
 
 ## 迁移边界
 
-迁移包不包含账号、会话、任务、结果或手填余额。可选 policy.json 仅在没有本地设置时导入。机器间不共享计数或去重记录，不要在新机重发旧任务。客户端名称用于记录来源，不是安全隔离。只接入受信任的本机程序，不开放到局域网或公网。
+迁移包不包含账号、会话、任务、结果、手填余额、限免确认、探索开关或价格档案自动选用授权。可选 policy.json 仅在没有本地设置时导入。机器间不共享计数或去重记录，不要在新机重发旧任务。客户端名称用于记录来源，不是安全隔离。只接入受信任的本机程序，不开放到局域网或公网。

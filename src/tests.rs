@@ -1,4 +1,240 @@
 use super::*;
+pub(super) mod offline {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static STARTED: AtomicUsize = AtomicUsize::new(0);
+    pub fn probe(worker: &str) -> Value {
+        let mut ms = vec![json!({"id":providers::default_model(worker)})];
+        if worker == "workbuddy" {
+            ms.push(json!({"id":routing::FREE}));
+        }
+        json!({"models":ms,"checked":now(),"online":true})
+    }
+    pub fn execute(
+        worker: &str,
+        _kind: &str,
+        source: &str,
+        _model: &str,
+        _effort: &str,
+    ) -> Result<providers::Output> {
+        if source != "parallel fixture" {
+            return Err("unexpected offline request".into());
+        }
+        STARTED.fetch_add(1, Ordering::SeqCst);
+        for _ in 0..200 {
+            if STARTED.load(Ordering::SeqCst) == 2 {
+                return Ok(providers::Output {
+                    text: format!("offline:{worker}"),
+                    tokens: Some(7),
+                    credits: (worker == "workbuddy").then_some(0.25),
+                });
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Err("expected parallel execution".into())
+    }
+}
+#[test]
+fn concurrent_batch_invalidates_surprise_charge_and_deduplicates() {
+    let mut h = sample();
+    h.config.pricing.free_until = now() + 600;
+    h.probes["workbuddy"] = offline::probe("workbuddy");
+    h.probes["doubao"] = offline::probe("doubao");
+    let hub = Arc::new(Mutex::new(h));
+    let submit = || {
+        agent::route(hub.clone(),json!({"op":"batch","client":"offline","args":{"tasks":[
+        {"kind":"proof","worker":"doubao","model":providers::default_model("doubao"),"budget":"economy","source":"parallel fixture","request_id":"a","policyVersion":0},
+        {"kind":"proof","worker":"workbuddy","model":routing::FREE,"budget":"free","source":"parallel fixture","request_id":"b","policyVersion":0}
+    ]}})).unwrap()
+    };
+    let v = submit();
+    assert_eq!(v["tasks"][1]["decision"]["estimate"], 0.);
+    for _ in 0..300 {
+        if !hub.lock().unwrap().busy {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let replay = submit();
+    assert_eq!(replay["tasks"][0]["reused"], true);
+    assert_eq!(replay["tasks"][1]["id"], v["tasks"][1]["id"]);
+    let h = hub.lock().unwrap();
+    assert!(!h.busy);
+    assert_eq!(h.count().unwrap(), 2);
+    assert_eq!(h.result(1, None).unwrap()["text"], "offline:doubao");
+    assert_eq!(h.result(2, None).unwrap()["text"], "offline:workbuddy");
+    assert_eq!(h.result(2, None).unwrap()["decision"]["budget"], "free");
+    assert_eq!(h.costs().unwrap()["workbuddy"]["accounted"], 0.25);
+    assert_eq!(h.config.pricing.free_until, 0);
+}
+fn priced(worker: &str, model: &str, base: f64) -> routing::Rate {
+    routing::Rate {
+        worker: worker.into(),
+        model: model.into(),
+        effort: "".into(),
+        base,
+        multiplier: 1.,
+        allow: false,
+        strengths: vec![],
+    }
+}
+#[test]
+fn free_requires_exact_model_fresh_confirmation_and_catalog() {
+    let mut h = sample();
+    let mut j = job("auto");
+    j.budget = Some(Budget::Free);
+    h.probes["workbuddy"]["models"] = json!([{"id":"hy4flash"},{"id":routing::FREE}]);
+    assert!(h.plan(&j, true, &[]).is_err());
+    h.config.pricing.free_until = now() + 120;
+    assert!(h.plan(&j, true, &[]).is_err());
+    h.config.pricing.free_until = now() + 900;
+    let v = h.plan(&j, true, &[]).unwrap();
+    assert_eq!(v.model, routing::FREE);
+    assert_eq!(v.estimate, Some(0.));
+    assert_eq!(
+        h.plan(&job("auto"), true, &[]).unwrap().model,
+        routing::FREE
+    );
+    j.worker = "workbuddy".into();
+    assert_eq!(h.plan(&j, true, &[]).unwrap().model, routing::FREE);
+    j.model = Some("hy4flash".into());
+    j.confirm = true;
+    assert!(h.plan(&j, false, &[]).is_err());
+    h.config.pricing.budget = Budget::Free;
+    j.budget = Some(Budget::Quality);
+    assert!(h.plan(&j, false, &[]).is_err());
+    h.probes["workbuddy"]["models"] = json!([{"id":"hy4flash"}]);
+    assert!(h.plan(&job("auto"), true, &[]).is_err());
+}
+#[test]
+fn premium_effort_and_portable_consent() {
+    let mut h = sample();
+    let mut j = job("doubao");
+    j.model = Some("person-kimi-k3-1-pro-261111".into());
+    h.probes["doubao"]["models"] = json!([{"id":j.model,"efforts":["high","max"]}]);
+    j.effort = "max".into();
+    let mut r = priced("doubao", j.model.as_ref().unwrap(), 0.6);
+    r.multiplier = 3.;
+    r.effort = "max".into();
+    h.config.pricing.rates.push(r);
+    j.budget = Some(Budget::Quality);
+    assert!(h.plan(&j, true, &[]).is_err());
+    h.config.pricing.rates[0].allow = true;
+    assert!(h.config.valid());
+    let v = h.plan(&j, true, &[]).unwrap();
+    assert!((v.estimate.unwrap() - 1.8).abs() < 1e-9);
+    assert!(v.reason.contains("OfficeQA"));
+    j.effort = "high".into();
+    assert!(h.plan(&j, true, &[]).is_err());
+    j.effort = "max".into();
+    j.budget = Some(Budget::Economy);
+    assert!(h.plan(&j, true, &[]).is_err());
+    h.config.pricing.free_until = now() + 500;
+    h.config.pricing.explore = true;
+    h.config.pricing.portable();
+    assert!(!h.config.pricing.rates[0].allow);
+    assert_eq!(h.config.pricing.free_until, 0);
+    assert!(!h.config.pricing.explore);
+}
+#[test]
+fn costs_use_actual_before_estimate_and_separate_platform_limits() {
+    let mut h = sample();
+    let wb = job("workbuddy");
+    let model = providers::default_model("workbuddy");
+    h.config.pricing.limits.insert(
+        "workbuddy".into(),
+        routing::Limits {
+            single: 1.,
+            daily: 2.,
+        },
+    );
+    assert!(h.plan(&wb, true, &[]).is_err());
+    h.config.pricing.rates.push(priced("workbuddy", model, 0.5));
+    h.db.execute("INSERT INTO jobs(id,time,day,worker,kind,state) VALUES(1,?,?,'workbuddy','summary','done')",params![now(),today()]).unwrap();
+    h.db.execute(
+        "INSERT INTO runs(job,model,label) VALUES(1,?,'Flash')",
+        [model],
+    )
+    .unwrap();
+    assert!(h.plan(&wb, true, &[]).is_err());
+    assert!(h.plan(&job("doubao"), true, &[]).is_ok());
+    h.db.execute("INSERT INTO decisions VALUES(1,1.9,'{}')", [])
+        .unwrap();
+    h.db.execute("INSERT INTO codebuddy_usage VALUES(1,0.75)", [])
+        .unwrap();
+    let c = h.costs().unwrap();
+    assert_eq!(c["workbuddy"]["accounted"], 0.75);
+    assert_eq!(c["doubao"]["accounted"], 0.);
+    assert_eq!(h.plan(&wb, true, &[]).unwrap().estimate, Some(0.75));
+    h.config.pricing.limits.get_mut("workbuddy").unwrap().daily = 1.4;
+    assert!(h.plan(&wb, true, &[]).is_err());
+}
+#[test]
+fn exploration_is_opt_in_and_never_more_expensive() {
+    let mut h = sample();
+    let m = providers::default_model("doubao");
+    h.config.enabled.insert("grok".into(), false);
+    h.config.enabled.insert("workbuddy".into(), false);
+    h.config.pricing.budget = Budget::Quality;
+    let mut alternate = priced("doubao", "other", 0.5);
+    alternate.allow = true;
+    h.config.pricing.rates = vec![priced("doubao", m, 1.), alternate];
+    h.probes["doubao"]["models"] = json!([{"id":m},{"id":"other"}]);
+    for id in 1..=9 {
+        h.db.execute(
+            "INSERT INTO jobs(id,day,worker,kind,state) VALUES(?,?,'doubao','summary','done')",
+            params![id, today()],
+        )
+        .unwrap();
+        h.db.execute(
+            "INSERT INTO runs(job,model,label) VALUES(?,?,'Flash')",
+            params![id, m],
+        )
+        .unwrap();
+        h.db.execute("INSERT INTO reviews VALUES(?,'accepted','Web')", [id])
+            .unwrap();
+    }
+    let preview = |h: &Hub| h.plan(&job("auto"), true, &[]).unwrap();
+    assert_eq!(preview(&h).model, m);
+    h.config.pricing.explore = true;
+    assert!(preview(&h).exploration);
+    assert_eq!(preview(&h).model, "other");
+    h.config.pricing.rates[1].base = 1.1;
+    assert_eq!(preview(&h).model, m);
+    h.db.execute("UPDATE reviews SET verdict='rejected'", [])
+        .unwrap();
+    assert_eq!(preview(&h).model, "other");
+}
+#[test]
+fn batch_preview_pins_and_atomic_rejection() {
+    let hub = Arc::new(Mutex::new(sample()));
+    let call = |op: &str, tasks: Value| {
+        agent::route(
+            hub.clone(),
+            json!({"client":"check","op":op,"args":{"tasks":tasks}}),
+        )
+    };
+    let tasks = json!([{"kind":"summary"},{"kind":"proof","worker":"doubao"},{"kind":"extract"}]);
+    let p = call("batch-preview", tasks.clone()).unwrap();
+    assert_eq!(p["tasks"][1]["worker"], "doubao");
+    assert_ne!(p["tasks"][0]["worker"], p["tasks"][2]["worker"]);
+    assert!(call("batch-preview", json!([tasks[1], tasks[1]])).is_err());
+    assert!(call("batch-preview", json!([])).is_err());
+    let mut item = json!({"worker":"doubao","kind":"proof","model":providers::default_model("doubao"),"budget":"economy","policyVersion":0,"source":"Example","request_id":"key"});
+    assert!(call("batch", json!([item, item])).is_err());
+    let first = item.clone();
+    item["request_id"] = json!("key2");
+    item["policyVersion"] = json!(77);
+    assert!(call("batch", json!([first, item])).is_err());
+    assert!(call(
+        "batch",
+        json!([{"kind":"summary","request_id":"a","source":"Example"}])
+    )
+    .is_err());
+    hub.lock().unwrap().config.daily = 2;
+    assert!(call("batch-preview", tasks).is_err());
+    assert_eq!(hub.lock().unwrap().count().unwrap(), 0);
+}
 fn sample() -> Hub {
     let mut h = Hub::open(Connection::open_in_memory().unwrap()).unwrap();
     for id in IDS {
@@ -39,6 +275,8 @@ fn manual_and_consent() {
 }
 fn job(worker: &str) -> Job {
     Job {
+        budget: None,
+        policy_version: None,
         model: None,
         effort: String::new(),
         expected: None,

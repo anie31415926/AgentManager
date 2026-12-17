@@ -30,6 +30,7 @@ pub fn initialize(h: &mut Hub) -> Result<()> {
         if path.is_file() {
             let mut cfg: Config = serde_json::from_slice(&fs::read(path)?)?;
             cfg.manual.clear();
+            cfg.pricing.portable();
             cfg.version = 0;
             if !cfg.valid() {
                 return Err("迁移策略格式不正确".into());
@@ -59,7 +60,7 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
         .filter(|x| valid_name(x))
         .ok_or("无效的客户端名称")?;
     let origin = format!("Agent:{client}");
-    let mut args = req["args"].clone();
+    let args = req["args"].clone();
     match req["op"].as_str().unwrap_or_default() {
         "status" | "doctor" => {
             let h = hub.lock().unwrap();
@@ -104,37 +105,44 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
                 .result(id, Some(&origin))
                 .map_err(|_| "当前客户端没有该任务".into())
         }
-        "preview" | "dispatch" => {
-            let obj = args.as_object_mut().ok_or("请传入任务对象")?;
-            let key = obj.remove("request_id");
-            let reqid = match key.as_ref() {
-                None if req["op"] == "preview" => None,
-                None => return Err("派单需要唯一 request_id".into()),
-                Some(v) => Some(
-                    v.as_str()
-                        .filter(|s| valid_name(s))
-                        .ok_or("request_id 只接受 1-64 位字母、数字、点、连字符或下划线")?,
-                ),
-            };
-            if obj.contains_key("confirm") {
-                return Err("Agent 不能代替用户确认".into());
-            }
-            obj.entry("worker").or_insert(json!("auto"));
-            let preview = req["op"] == "preview";
-            if preview {
-                obj.entry("source").or_insert(json!("preview"));
-            }
-            let job: Job = serde_json::from_value(args)?;
-            if preview {
-                let h = hub.lock().unwrap();
-                let worker = h.choose(&job, true)?;
-                let (model, label) = h.model(&worker, &job)?;
-                let history = h.reviews(Some((&worker, &model, &job.kind)))?.pop();
-                Ok(
-                    json!({"sent":false,"worker":worker,"model":model,"label":label,"kind":job.kind,"effort":job.effort,"review":"Codex","reviews30d":history,"policyVersion":h.config.version}),
-                )
+        "preview" | "dispatch" | "batch" | "batch-preview" => {
+            let preview = matches!(req["op"].as_str(), Some("preview" | "batch-preview"));
+            let batch = matches!(req["op"].as_str(), Some("batch" | "batch-preview"));
+            let tasks = if batch {
+                args["tasks"].as_array().ok_or("需要 tasks 数组")?.clone()
             } else {
-                dispatch(hub, job, &origin, reqid)
+                vec![args]
+            };
+            let mut items = vec![];
+            for mut args in tasks {
+                let obj = args.as_object_mut().ok_or("请传入任务对象")?;
+                let key = obj.remove("request_id");
+                let request = if preview {
+                    None
+                } else {
+                    Some(
+                        key.as_ref()
+                            .and_then(Value::as_str)
+                            .filter(|s| valid_name(s))
+                            .ok_or("派单需要唯一 request_id")?
+                            .to_owned(),
+                    )
+                };
+                if obj.contains_key("confirm") {
+                    return Err("Agent 不能代替用户确认".into());
+                }
+                obj.entry("worker").or_insert(json!("auto"));
+                if preview {
+                    obj.entry("source").or_insert(json!("preview"));
+                }
+                let job: Job = serde_json::from_value(args)?;
+                items.push((job, request));
+            }
+            let mut result = submit(hub, items, &origin, preview)?;
+            if batch {
+                Ok(json!({"tasks":result}))
+            } else {
+                Ok(result.remove(0))
             }
         }
         _ => Err("未知 Agent 操作".into()),
@@ -218,7 +226,10 @@ fn ensure() -> Result<()> {
 pub fn invoke(client: &str, op: &str, args: Value) -> Result<Value> {
     ensure()?;
     let call = |op: &str, a: Value| http("agent", json!({"client":client,"op":op,"args":a}));
-    if matches!(op, "dispatch" | "preview" | "models") {
+    if matches!(
+        op,
+        "dispatch" | "preview" | "models" | "batch" | "batch-preview"
+    ) {
         for _ in 0..24 {
             let s = call("status", json!({}))?;
             if s["syncing"] != true {
@@ -241,8 +252,9 @@ pub fn invoke(client: &str, op: &str, args: Value) -> Result<Value> {
     Ok(v)
 }
 fn usage() {
+    println!("Batch: batch-preview | batch   Read up to three tasks as UTF-8 JSON on stdin");
     println!("Review: AI-Hub.exe [--client NAME] review ID accepted|edited|rejected|unrated");
-    println!("AI Hub {VERSION} (Windows x64)\nAI-Hub.exe [--client NAME] COMMAND\n  doctor | status | models WORKER | jobs | result ID [WAIT_SECONDS]\n  preview | dispatch        Read one UTF-8 JSON task on stdin\n  mcp                       Start stdio MCP\n  mcp-config                Print MCP configuration for this location\n  export-policy             Print portable policy without manual balances\n  serve                     Run the dashboard on http://{ADDR}");
+    println!("AI Hub {VERSION} (Windows x64)\nAI-Hub.exe [--client NAME] COMMAND\n  doctor | status | models WORKER | jobs | result ID [WAIT_SECONDS]\n  preview | dispatch        Read one UTF-8 JSON task on stdin\n  batch-preview | batch     Read UTF-8 JSON with tasks array on stdin\n  review ID VERDICT\n  mcp                       Start stdio MCP\n  mcp-config                Print MCP configuration for this location\n  export-policy             Print portable policy without manual balances\n  serve                     Run the dashboard on http://{ADDR}");
 }
 fn action(client: &str, op: &str, rest: &[String]) -> Result<Value> {
     if !valid_name(client) {
@@ -259,6 +271,7 @@ fn action(client: &str, op: &str, rest: &[String]) -> Result<Value> {
                 serde_json::from_value(invoke(client, "status", json!({}))?["config"].clone())?;
             policy.version = 0;
             policy.manual.clear();
+            policy.pricing.portable();
             return Ok(json!(policy));
         }
         "doctor" | "status" | "jobs" => json!({}),
@@ -269,10 +282,10 @@ fn action(client: &str, op: &str, rest: &[String]) -> Result<Value> {
         "result" => {
             json!({"id":rest.first().ok_or("需要任务编号")?.parse::<i64>()?,"wait":rest.get(1).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(0)})
         }
-        "preview" | "dispatch" => {
+        "preview" | "dispatch" | "batch" | "batch-preview" => {
             let mut text = String::new();
-            io::stdin().take(50001).read_to_string(&mut text)?;
-            if text.len() > 49000 {
+            io::stdin().take(128001).read_to_string(&mut text)?;
+            if text.len() > 128000 {
                 return Err("请求过长".into());
             }
             serde_json::from_str(text.trim_start_matches('\u{feff}'))?

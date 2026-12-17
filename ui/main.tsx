@@ -33,6 +33,7 @@ import {
   Star,
   Code2,
   Settings2,
+  Wallet,
 } from "lucide-react";
 import "./ui.css";
 
@@ -51,6 +52,7 @@ const nav = [
   ["模型管理", Boxes],
   ["用量分析", Activity],
   ["Agent 接入", Plug],
+  ["成本调度", Wallet],
 ];
 const kinds = {
   summary: "文本摘要",
@@ -419,7 +421,7 @@ function Quick({ d, save, go }) {
           ))}
         </div>
         <div className="split">
-          <span>当前优先</span>
+          <span>摘要优先 · {tiers[c.pricing.budget]}</span>
           <b className="brand">
             {d.auto ? (
               <>
@@ -799,6 +801,466 @@ function ModelInfo({ id, d, close, save }) {
     </Modal>
   );
 }
+const tiers = {
+  free: "仅免费",
+  economy: "经济",
+  balanced: "均衡",
+  quality: "质量",
+};
+const paidWorkers = ["doubao", "workbuddy"];
+const freeModel = "hy4flash-free";
+const points = (n) => (n == null ? "未知" : Number(n.toFixed(4)));
+function TierSelect({ d, value, onChange, disabled = false }) {
+  return (
+    <label>
+      成本档位
+      <select
+        value={value}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value)}
+      >
+        {Object.entries(tiers).map(([key, name]) => (
+          <option
+            key={key}
+            value={key}
+            disabled={d.config.pricing.budget === "free" && key !== "free"}
+          >
+            {name}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+const sameRate = (a, b) =>
+  a.worker === b.worker && a.model === b.model && a.effort === b.effort;
+function RateEditor({ d, initial, rates, close, apply }) {
+  const [r, set] = useState(
+    initial || {
+      worker: "doubao",
+      model: d.providers.doubao.flash,
+      effort: "",
+      base: 0,
+      multiplier: 1,
+      allow: false,
+      strengths: [],
+    },
+  );
+  const change = (patch) => set({ ...r, ...patch });
+  const model = models(d, r.worker).find((m) => m.id === r.model);
+  const sample = d.costs.samples.find((x) => sameRate(r, x));
+  const conflict = rates.some((x) => x !== initial && sameRate(r, x));
+  return (
+    <Modal title={initial ? "编辑价格档案" : "新增价格档案"} close={close}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (model && !conflict && r.model !== freeModel) apply(r);
+        }}
+      >
+        <div className="formbody">
+          <div className="dispatchFields">
+            <label>
+              平台
+              <select
+                value={r.worker}
+                onChange={(e) => {
+                  const worker = e.target.value;
+                  change({
+                    worker,
+                    model: d.providers[worker].flash,
+                    effort: "",
+                    allow: false,
+                    base: 0,
+                    multiplier: 1,
+                  });
+                }}
+              >
+                {paidWorkers.map((id) => (
+                  <option key={id} value={id}>
+                    {names[id]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <ModelSelect
+              d={d}
+              id={r.worker}
+              label="模型"
+              value={r.model}
+              change={(model) => change({ model, effort: "", allow: false })}
+            />
+          </div>
+          <small>{r.model}</small>
+          {!!model?.efforts?.length && (
+            <label>
+              推理强度
+              <select
+                value={r.effort}
+                onChange={(e) =>
+                  change({ effort: e.target.value, allow: false })
+                }
+              >
+                <option value="">模型默认</option>
+                {model.efforts.map((k) => (
+                  <option key={k} value={k}>
+                    {strength[k]}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <div className="dispatchFields rates">
+            <label>
+              基准积分
+              <input
+                type="number"
+                required
+                min="0.0001"
+                max="1000000"
+                step="any"
+                value={r.base || ""}
+                onChange={(e) => change({ base: +e.target.value })}
+              />
+            </label>
+            <label>
+              消耗倍率
+              <input
+                type="number"
+                required
+                min="0.01"
+                max="1000"
+                step="any"
+                value={r.multiplier || ""}
+                onChange={(e) => change({ multiplier: +e.target.value })}
+              />
+            </label>
+          </div>
+          <div className="split">
+            <b>每单预估 {points(r.base * r.multiplier)}</b>
+            <small>30 天实扣均值 {points(sample?.mean)}</small>
+          </div>
+          <div>擅长任务</div>
+          <div className="kindChecks">
+            {Object.entries(kinds).map(([key, name]) => (
+              <label className="check" key={key}>
+                <input
+                  type="checkbox"
+                  checked={r.strengths.includes(key)}
+                  onChange={(e) =>
+                    change({
+                      strengths: e.target.checked
+                        ? [...r.strengths, key]
+                        : r.strengths.filter((x) => x !== key),
+                    })
+                  }
+                />
+                {name}
+              </label>
+            ))}
+          </div>
+          <div className="split">
+            授权均衡 / 质量档自动选用
+            <Switch
+              label="授权自动选用"
+              value={r.allow}
+              onChange={(allow) => change({ allow })}
+            />
+          </div>
+          {r.allow && (
+            <p className="notice warn">
+              普通任务余额未知时也可使用此档案，可能扣除积分。
+            </p>
+          )}
+          {conflict && (
+            <p className="notice warn">已有相同模型及推理强度的档案</p>
+          )}
+          {r.model === freeModel && (
+            <p className="notice warn">限免模型仅按活动截止时间校验</p>
+          )}
+        </div>
+        <footer>
+          <button type="button" onClick={close}>
+            取消
+          </button>
+          <button
+            className="primary"
+            disabled={!model || conflict || r.model === freeModel}
+          >
+            <Check />
+            确认档案
+          </button>
+        </footer>
+      </form>
+    </Modal>
+  );
+}
+function Costs({ d, save }) {
+  const [p, set] = useState(d.config.pricing),
+    [editor, edit] = useState(null);
+  useEffect(() => {
+    set(d.config.pricing);
+    edit(null);
+  }, [d.config.version]);
+  const change = (patch) => set({ ...p, ...patch });
+  const dirty = JSON.stringify(p) !== JSON.stringify(d.config.pricing);
+  const listed =
+    d.providers.workbuddy.online &&
+    models(d, "workbuddy").some((m) => m.id === freeModel);
+  const status = !p.freeUntil
+    ? "未确认"
+    : p.freeUntil <= Date.now() / 1000 + 120
+      ? "到期或即将到期"
+      : !listed
+        ? "目录不可用"
+        : p.freeUntil !== d.config.pricing.freeUntil
+          ? "待保存"
+          : d.costs.freeActive
+            ? "已确认"
+            : "待同步";
+  return (
+    <>
+      <form
+        className="panel costs"
+        onSubmit={(e) => {
+          e.preventDefault();
+          save({ ...d.config, pricing: p });
+        }}
+      >
+        <div className={"sectionTitle" + (dirty ? " unsaved" : "")}>
+          <h2>成本策略{dirty && <small> · 待保存</small>}</h2>
+          <button className="primary" disabled={d.busy || !dirty}>
+            <Check />
+            保存策略
+          </button>
+        </div>
+        <div className="costGrid">
+          <section>
+            <h3>默认档位</h3>
+            <div className="modes">
+              {Object.entries(tiers).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={p.budget === key ? "picked" : ""}
+                  aria-pressed={p.budget === key}
+                  onClick={() => change({ budget: key })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <small>
+              {
+                {
+                  free: "限免失效即停止，不切换收费模型",
+                  economy: "限免优先，其次为经济模型",
+                  balanced: "综合成本、耗时与采用记录",
+                  quality: "优先任务匹配度与采用记录",
+                }[p.budget]
+              }
+            </small>
+            <div className="split">
+              低成本探索 · 约 10%
+              <Switch
+                label="低成本探索"
+                value={p.explore}
+                onChange={(explore) => change({ explore })}
+              />
+            </div>
+          </section>
+          <section>
+            <div className="split">
+              <h3 className="brand">
+                <Logo id="workbuddy" size={20} />
+                WorkBuddy 限免
+              </h3>
+              <b className={status === "已确认" ? "positive" : ""}>{status}</b>
+            </div>
+            <label>
+              已核实的活动截止时间 · 本地时间
+              <input
+                type="datetime-local"
+                disabled={!listed && !p.freeUntil}
+                value={p.freeUntil ? localDate(p.freeUntil) : ""}
+                max={localDate(Date.now() / 1000 + 365 * 86400)}
+                onChange={(e) =>
+                  change({
+                    freeUntil: e.target.value
+                      ? Math.floor(new Date(e.target.value).getTime() / 1000)
+                      : 0,
+                  })
+                }
+              />
+            </label>
+            <div className="split">
+              <small>
+                {freeModel} · {listed ? "目录可用" : "目录未发现"}
+              </small>
+              <button
+                type="button"
+                className="link"
+                disabled={!p.freeUntil}
+                onClick={() => change({ freeUntil: 0 })}
+              >
+                撤销确认
+              </button>
+            </div>
+          </section>
+        </div>
+        <div className="sectionTitle">
+          <h2>积分预算</h2>
+          <small>本机预估 · 0 不限</small>
+        </div>
+        <div className="costGrid">
+          {paidWorkers.map((id) => {
+            const c = d.costs[id],
+              l = p.limits[id] || { single: 0, daily: 0 };
+            return (
+              <section key={id}>
+                <div className="split">
+                  <h3 className="brand">
+                    <Logo id={id} size={21} />
+                    {names[id]}
+                  </h3>
+                  <small>{id === "workbuddy" ? "通用积分" : "豆包积分"}</small>
+                </div>
+                <div className="split">
+                  <span>今日已计</span>
+                  <b>
+                    {points(c.accounted)}
+                    {l.daily > 0 ? " / " + l.daily : ""}
+                    {c.unknown > 0 && <em> · {c.unknown} 笔未知</em>}
+                  </b>
+                </div>
+                <div className="rates dispatchFields">
+                  {["single", "daily"].map((key) => (
+                    <label key={key}>
+                      {key === "single" ? "单笔上限" : "每日上限"}
+                      <input
+                        aria-label={
+                          names[id] +
+                          (key === "single" ? "单笔上限" : "每日上限")
+                        }
+                        type="number"
+                        min="0"
+                        max="10000000"
+                        step="any"
+                        placeholder="0"
+                        value={l[key] || ""}
+                        onChange={(e) =>
+                          change({
+                            limits: {
+                              ...p.limits,
+                              [id]: { ...l, [key]: +e.target.value },
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                  ))}
+                </div>
+              </section>
+            );
+          })}
+        </div>
+        <div className="sectionTitle">
+          <h2>价格档案</h2>
+          <button
+            type="button"
+            className="link"
+            onClick={() => edit({ index: -1 })}
+          >
+            <Plus size={16} />
+            新增档案
+          </button>
+        </div>
+        {p.rates.length === 0 && (
+          <p className="emptyPrice">暂未录入价格 · 未知费用不按免费计算</p>
+        )}
+        {p.rates.map((r, i) => (
+          <div className="priceRow" key={i}>
+            <Logo id={r.worker} size={20} />
+            <div>
+              <b>
+                {modelLabel(d, r.worker, r.model)} ·{" "}
+                {strength[r.effort] || "默认"}
+              </b>
+              <small>
+                {r.strengths.map((k) => kinds[k]).join("、") || r.model}
+              </small>
+            </div>
+            <span>
+              {r.base} × {r.multiplier} = {points(r.base * r.multiplier)}
+            </span>
+            <span>{r.allow ? "已授权" : "仅估价"}</span>
+            <button
+              type="button"
+              className="icon"
+              title="编辑档案"
+              onClick={() => edit({ index: i })}
+            >
+              <Settings2 size={17} />
+            </button>
+            <button
+              type="button"
+              className="icon"
+              title="移除档案"
+              onClick={() => change({ rates: p.rates.filter((x) => x !== r) })}
+            >
+              <Trash2 size={17} />
+            </button>
+          </div>
+        ))}
+        <div className="sectionTitle">
+          <h2>公开评测</h2>
+          <a
+            className="link"
+            href="https://huggingface.co/moonshotai/Kimi-K3.1-Pro"
+            rel="noreferrer"
+            target="_blank"
+          >
+            Kimi 模型卡 · max
+          </a>
+        </div>
+        <div className="tablewrap">
+          <table>
+            <thead>
+              <tr>
+                <th>豆包模型</th>
+                <th>DeepSWE v1.1</th>
+                <th>OfficeQA Pro v2</th>
+              </tr>
+            </thead>
+            <tbody>
+              {d.costs.benchmarks.map(([id, swe, office]) => (
+                <tr key={id}>
+                  <td>{modelLabel(d, "doubao", id)}</td>
+                  <td>{swe}</td>
+                  <td>{office}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </form>
+      {editor && (
+        <RateEditor
+          d={d}
+          rates={p.rates}
+          initial={p.rates[editor.index]}
+          close={() => edit(null)}
+          apply={(r) => {
+            const rates = p.rates.slice();
+            rates[editor.index < 0 ? rates.length : editor.index] = r;
+            change({ rates });
+            edit(null);
+          }}
+        />
+      )}
+    </>
+  );
+}
 function Rules({ d, save }) {
   const [c, set] = useState(d.config);
   useEffect(() => set(d.config), [d.config.version]);
@@ -1069,21 +1531,71 @@ function Composer({ d, close, submitted, report, initial }) {
     [sending, setSending] = useState(false);
   const [override, change] = useState(initial.modelHint || ""),
     [effort, setEffort] = useState("");
-  const eng = engineering(kind),
-    auto = eng ? d.engineeringAuto : d.auto;
-  const target = worker === "auto" ? auto : worker;
-  const model = override || d.config.models[target],
-    provider = d.providers[target];
+  const eng = engineering(kind);
+  const [budget, setBudget] = useState(d.config.pricing.budget);
+  const [preview, update] = useState(null);
+  const query = JSON.stringify({
+    worker,
+    kind,
+    model: override || null,
+    effort,
+    budget,
+    policyVersion: d.config.version,
+    confirm: worker !== "auto",
+    source: "preview",
+  });
+  const key = JSON.stringify([
+    query,
+    d.busy,
+    d.syncing,
+    d.today,
+    d.updated,
+    d.costs.freeActive,
+  ]);
+  useEffect(() => {
+    let current = true;
+    if (!d.syncing && !d.busy)
+      api("preview", JSON.parse(query))
+        .then((plan) => {
+          if (current) {
+            // A background refresh must not replace a free preview with a paid route.
+            if (
+              worker === "auto" &&
+              plan.priceSource === "promotion" &&
+              !override
+            )
+              change(plan.model);
+            else update({ key, plan });
+          }
+        })
+        .catch((e) => {
+          if (current) update({ key, error: e.message });
+        });
+    return () => {
+      current = false;
+    };
+  }, [key]);
+  const ready = preview?.key === key ? preview : null,
+    plan = ready?.plan;
+  const auto = worker === "auto" ? plan?.worker : null;
+  const target = auto || (worker !== "auto" ? worker : null);
+  const model = plan?.model || override || d.config.models[target];
+  const provider = d.providers[target];
   const current = models(d, target).find((m) => m.id === model);
-  const valid = target && provider.ready && current;
   const credit =
     target &&
     target !== "grok" &&
     !eng &&
     d.config.credits &&
     provider.left == null &&
-    model === provider.flash;
-  const need = target && target !== "grok" && worker !== "auto" && !credit;
+    model === provider.flash &&
+    (!effort || effort === "low");
+  const need =
+    plan &&
+    target !== "grok" &&
+    worker !== "auto" &&
+    !credit &&
+    plan.priceSource !== "promotion";
   function reset() {
     change("");
     setEffort("");
@@ -1097,9 +1609,11 @@ function Composer({ d, close, submitted, report, initial }) {
         ? "今日派单已满"
         : eng && !d.engineeringReady
           ? "未检测到 Node.js"
-          : !valid
-            ? "暂无可用执行端"
-            : "";
+          : !ready
+            ? "预览中"
+            : !plan
+              ? "不可派单"
+              : "";
   async function send(e) {
     e.preventDefault();
     if (sending || reason) return;
@@ -1111,8 +1625,10 @@ function Composer({ d, close, submitted, report, initial }) {
         source,
         confirm,
         expected: target,
-        model,
-        effort,
+        model: plan.model,
+        effort: plan.effort,
+        budget: plan.budget,
+        policyVersion: plan.policyVersion,
       });
       submitted(j);
     } catch (e) {
@@ -1151,8 +1667,8 @@ function Composer({ d, close, submitted, report, initial }) {
                   reset();
                 }}
               >
-                <option value="auto" disabled={!auto}>
-                  自动调度 · {names[auto] || "不可用"}
+                <option value="auto" disabled={d.config.mode === "manual"}>
+                  自动调度{auto ? " · " + names[auto] : ""}
                 </option>
                 {workers.map((id) => (
                   <option key={id} value={id} disabled={!d.providers[id].ready}>
@@ -1174,12 +1690,26 @@ function Composer({ d, close, submitted, report, initial }) {
               }}
             />
           </div>
+          <TierSelect
+            d={d}
+            value={budget}
+            onChange={(b) => {
+              setBudget(b);
+              if (worker === "auto") change("");
+              setConfirm(false);
+            }}
+          />
           {target === "doubao" && !!current?.efforts?.length && (
             <label>
               推理强度
               <select
-                value={effort}
-                onChange={(e) => setEffort(e.target.value)}
+                value={plan?.effort || effort}
+                onChange={(e) => {
+                  setEffort(e.target.value);
+                  setWorker(target);
+                  change(model);
+                  setConfirm(false);
+                }}
               >
                 <option value="">模型默认</option>
                 {current.efforts.map((k) => (
@@ -1196,7 +1726,7 @@ function Composer({ d, close, submitted, report, initial }) {
               <em>{source.length} / 6000</em>
             </div>
             <textarea
-              rows={5}
+              rows={4}
               maxLength={6000}
               placeholder="仅限已授权、非敏感的文本"
               required
@@ -1205,6 +1735,17 @@ function Composer({ d, close, submitted, report, initial }) {
             />
           </label>
           {eng && <p className="notice">单文件候选 · 仅归档，待 Codex 复核</p>}
+          {ready?.error && (
+            <p className="notice warn" role="alert">
+              {ready.error}
+            </p>
+          )}
+          {plan && (
+            <p className="notice" aria-live="polite">
+              {names[target]} · {plan.label} · {plan.reason}
+              {credit && " · 余额未提供"}
+            </p>
+          )}
           {need ? (
             <label className="check">
               <input
@@ -1213,8 +1754,8 @@ function Composer({ d, close, submitted, report, initial }) {
                 checked={confirm}
                 onChange={(e) => setConfirm(e.target.checked)}
               />
-              非实时余额，确认使用 {names[target]} 一次
-              {target === "workbuddy" ? "（可扣通用积分）" : ""}
+              确认使用 {names[target]} 一次，可能扣除
+              {target === "workbuddy" ? "通用" : ""}积分
             </label>
           ) : target === "grok" ? (
             <p className="notice">
@@ -1223,11 +1764,6 @@ function Composer({ d, close, submitted, report, initial }) {
               {d.providers.grok.billing === "unlimited"
                 ? " · 平台超额计费不限额"
                 : ""}
-            </p>
-          ) : credit ? (
-            <p className="notice">
-              {target === "workbuddy" ? "通用积分计费" : "普通任务"} ·
-              余额未提供 · 计入每日派单上限
             </p>
           ) : null}
         </div>
@@ -1301,6 +1837,18 @@ function Result({ id, d, close, report, load }) {
             <small>{j.model}</small>
           </div>
         )}
+        {r?.decision && (
+          <p className="notice">
+            {tiers[r.decision.budget]} · {r.decision.reason}
+          </p>
+        )}
+        {!running &&
+          r?.decision?.priceSource === "promotion" &&
+          (r.credits !== 0 || r.state !== "done") && (
+            <p className="notice warn">
+              限免核验异常，已撤销确认。请核对 WorkBuddy 账单。
+            </p>
+          )}
         {r?.proof && (
           <div className="proof">
             <b>
@@ -1572,6 +2120,7 @@ function Connect({ d, report, go }) {
     [client, setClient] = useState("codex"),
     [format, setFormat] = useState(0),
     [kind, setKind] = useState("summary"),
+    [budget, setBudget] = useState(d.config.pricing.budget),
     [preview, setPreview] = useState(null),
     [pending, setPending] = useState(false);
   useEffect(() => {
@@ -1581,7 +2130,7 @@ function Connect({ d, report, go }) {
   }, []);
   useEffect(() => {
     setPreview(null);
-  }, [kind, client, d.config.version, d.updated]);
+  }, [kind, client, budget, d.config.version, d.updated]);
   if (!info) return <LoaderCircle className="spin" />;
   if (info.error) return <p className="notice warn">{info.error}</p>;
   const valid = /^[a-zA-Z0-9_.-]{1,64}$/.test(client);
@@ -1595,7 +2144,7 @@ function Connect({ d, report, go }) {
     ),
     "codex mcp add ai-hub -- " + exe + " --client '" + client + "' mcp",
     "'" +
-      JSON.stringify({ kind }) +
+      JSON.stringify({ kind, budget }) +
       "' | & " +
       exe +
       " --client '" +
@@ -1605,7 +2154,9 @@ function Connect({ d, report, go }) {
   const check = async () => {
     setPending(true);
     try {
-      setPreview(await api("agent", { client, op: "preview", args: { kind } }));
+      setPreview(
+        await api("agent", { client, op: "preview", args: { kind, budget } }),
+      );
     } catch (e) {
       setPreview({ error: e.message });
     } finally {
@@ -1709,6 +2260,12 @@ function Connect({ d, report, go }) {
             ))}
           </select>
         </label>
+        <TierSelect
+          d={d}
+          value={budget}
+          onChange={setBudget}
+          disabled={pending}
+        />
         <button
           className="primary"
           disabled={pending || !valid || !d.config.mcp || d.syncing || d.busy}
@@ -1733,6 +2290,9 @@ function Connect({ d, report, go }) {
                 {names[preview.worker]} · 未发送
               </b>
               <code>{preview.model}</code>
+              <span>
+                {tiers[preview.budget]} · {preview.reason}
+              </span>
               <small>
                 {preview.reviews30d
                   ? "近 30 天同类任务 · 直接采用 " +
@@ -1911,6 +2471,7 @@ function App() {
           {tab === 3 && <Library d={d} save={save} edit={edit} show={show} />}
           {tab === 4 && <Analytics d={d} />}
           {tab === 5 && <Connect d={d} report={report} go={go} />}
+          {tab === 6 && <Costs d={d} save={save} />}
         </div>
       </main>
       {modal?.id && <ModelInfo id={modal.id} d={d} close={close} save={save} />}

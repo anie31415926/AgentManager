@@ -14,6 +14,12 @@ use tiny_http::{Header, Request, Response, Server};
 mod agent;
 mod mcp;
 mod providers;
+#[cfg(not(test))]
+use providers as executor;
+#[cfg(test)]
+use tests::offline as executor;
+mod routing;
+use routing::{Budget, Pricing};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const ADDR: &str = "127.0.0.1:19427";
@@ -52,6 +58,8 @@ struct Estimate {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
+    pricing: Pricing,
     #[serde(default = "defaults")]
     models: BTreeMap<String, String>,
     #[serde(default = "yes")]
@@ -69,6 +77,7 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            pricing: Pricing::default(),
             version: 0,
             models: defaults(),
             credits: true,
@@ -84,7 +93,8 @@ impl Default for Config {
 }
 impl Config {
     fn valid(&self) -> bool {
-        (10..=80).contains(&self.reserve)
+        self.pricing.valid()
+            && (10..=80).contains(&self.reserve)
             && IDS[1..].iter().all(|id| {
                 self.models
                     .get(*id)
@@ -103,9 +113,13 @@ impl Config {
             })
     }
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Job {
+    #[serde(default)]
+    budget: Option<Budget>,
+    #[serde(default, rename = "policyVersion")]
+    policy_version: Option<u64>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -138,9 +152,11 @@ impl Hub {
         CREATE TABLE IF NOT EXISTS requests(client TEXT,request_id TEXT,job INTEGER UNIQUE,PRIMARY KEY(client,request_id));
         CREATE TABLE IF NOT EXISTS codebuddy_usage(job INTEGER PRIMARY KEY,credits REAL);
         CREATE TABLE IF NOT EXISTS reviews(job INTEGER PRIMARY KEY,verdict TEXT NOT NULL,reviewer TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS decisions(job INTEGER PRIMARY KEY,estimate REAL,data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,data TEXT);
         CREATE TABLE IF NOT EXISTS runs(job INTEGER PRIMARY KEY, model TEXT NOT NULL, label TEXT NOT NULL, effort TEXT, proof TEXT);
         CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY,day TEXT,time INTEGER,origin TEXT,worker TEXT,kind TEXT,size INTEGER,state TEXT,result TEXT,elapsed INTEGER,tokens INTEGER);
+        CREATE INDEX IF NOT EXISTS jobs_day_worker ON jobs(day,worker);
         UPDATE jobs SET state='failed',result='服务中断，未自动重试' WHERE state='running'")?;
         let config = match db.query_row("SELECT data FROM settings WHERE id=1", [], |r| {
             r.get::<_, String>(0)
@@ -256,9 +272,7 @@ impl Hub {
     fn info(&self, id: &str) -> Value {
         let mut v = self.probes.get(id).cloned().unwrap_or_else(|| json!({}));
         if id == "workbuddy" && v["transport"] == "codebuddy-cli" {
-            v["verified"]=json!(self.db.query_row(
-                "SELECT state='done' AND codebuddy_usage.job IS NOT NULL FROM jobs JOIN runs ON runs.job=jobs.id LEFT JOIN codebuddy_usage ON codebuddy_usage.job=jobs.id WHERE worker='workbuddy' AND model=? AND state!='running' ORDER BY jobs.id DESC LIMIT 1",
-                [&self.config.models[id]], |r| r.get::<_,bool>(0)).unwrap_or(false));
+            v["verified"] = json!(self.verified_model(&self.config.models[id]));
             v["creditsToday"]=json!(self.db.query_row("SELECT sum(credits) FROM codebuddy_usage JOIN jobs ON jobs.id=codebuddy_usage.job WHERE day=?", [today()],|r| r.get::<_,Option<f64>>(0)).unwrap_or(None));
         }
         v["calls"] = json!(self
@@ -332,34 +346,19 @@ impl Hub {
         ))
     }
     fn auto(&self, engineering: bool) -> Option<&'static str> {
-        if self.config.mode == "manual" {
-            return None;
-        }
-        let score = |id: &str| {
-            let v = self.info(id);
-            let left = v["left"].as_f64().unwrap_or(0.);
-            if self.config.mode == "daily" && !engineering && id != "grok" {
-                200. - v["calls"].as_f64().unwrap_or(100.)
-            } else if self.config.mode == "balance" {
-                left
-            } else {
-                left / (1. + (v["reset"].as_i64().unwrap_or(0) - now()).max(0) as f64 / 86400.)
-            }
+        let job = Job {
+            worker: "auto".into(),
+            kind: if engineering { "tests" } else { "summary" }.into(),
+            source: String::new(),
+            effort: String::new(),
+            model: None,
+            confirm: false,
+            expected: None,
+            policy_version: None,
+            budget: None,
         };
-        IDS[1..]
-            .iter()
-            .copied()
-            .filter(|id| {
-                let m = &self.config.models[*id];
-                let credit = !engineering && self.credits_allowed(id, m);
-                self.eligible(id, credit)
-                    && self.info(id)["verified"] != false
-                    && self.probes[*id]["models"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|x| x["id"] == m.as_str()))
-                    && self.info(id)["calls"].as_u64().unwrap_or(100) < self.config.caps[*id] as u64
-            })
-            .max_by(|a, b| score(a).total_cmp(&score(b)))
+        let plan = self.plan(&job, false, &[]).ok()?;
+        IDS.iter().copied().find(|id| *id == plan.worker)
     }
     fn state(&self) -> Result<Value> {
         let mut p = json!({});
@@ -377,18 +376,21 @@ impl Hub {
         "elapsed":r.get::<_,i64>(7)?,"tokens":r.get::<_,Option<i64>>(8)?,"model":r.get::<_,Option<String>>(9)?,"label":r.get::<_,Option<String>>(10)?,"effort":r.get::<_,Option<String>>(11)?,
         "verdict":r.get::<_,Option<String>>(12)?,"reviewer":r.get::<_,Option<String>>(13)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(
-            json!({"providers":p,"auto":self.auto(false),"engineeringAuto":self.auto(true),"engineeringReady":providers::engineering_ready(),"config":self.config,"busy":self.busy,"syncing":self.syncing,
+            json!({"providers":p,"auto":self.auto(false),"engineeringAuto":self.auto(true),"engineeringReady":providers::engineering_ready(),"config":self.config,"busy":self.busy,"syncing":self.syncing,"costs":self.costs()?,
             "updated":self.updated,"today":self.count()?,"jobs":jobs}),
         )
     }
     fn result(&self, id: i64, owner: Option<&str>) -> Result<Value> {
         Ok(self.db.query_row(
-            "SELECT state,result,origin,model,proof,effort,tokens,credits FROM jobs LEFT JOIN runs ON jobs.id=runs.job LEFT JOIN codebuddy_usage ON jobs.id=codebuddy_usage.job WHERE id=? AND (? IS NULL OR origin=?)",
+            "SELECT state,result,origin,model,proof,effort,tokens,credits,decisions.data FROM jobs LEFT JOIN runs ON jobs.id=runs.job LEFT JOIN codebuddy_usage ON jobs.id=codebuddy_usage.job LEFT JOIN decisions ON decisions.job=jobs.id WHERE id=? AND (? IS NULL OR origin=?)",
             params![id,owner,owner],
-            |r| Ok(json!({"state":r.get::<_,String>(0)?,"text":r.get::<_,String>(1)?,"model":r.get::<_,Option<String>>(3)?,"proof":r.get::<_,Option<String>>(4)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),"effort":r.get::<_,Option<String>>(5)?,"tokens":r.get::<_,Option<i64>>(6)?,"credits":r.get::<_,Option<f64>>(7)?})),
+            |r| Ok(json!({"state":r.get::<_,String>(0)?,"text":r.get::<_,String>(1)?,"model":r.get::<_,Option<String>>(3)?,"proof":r.get::<_,Option<String>>(4)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),"effort":r.get::<_,Option<String>>(5)?,"tokens":r.get::<_,Option<i64>>(6)?,"credits":r.get::<_,Option<f64>>(7)?,"decision":r.get::<_,Option<String>>(8)?.and_then(|s|serde_json::from_str::<Value>(&s).ok())})),
         )?)
     }
-    fn choose(&self, job: &Job, mcp: bool) -> Result<String> {
+    fn check(&self, job: &Job, mcp: bool) -> Result<()> {
+        if job.policy_version.is_some_and(|v| v != self.config.version) {
+            return Err("策略已变化，请重新预览".into());
+        }
         if !KINDS.contains(&job.kind.as_str())
             || job.source.trim().is_empty()
             || job.source.chars().count() > 6000
@@ -407,26 +409,16 @@ impl Hub {
         if self.count()? >= self.config.daily {
             return Err("已达今日派单上限".into());
         }
-        let id = if job.worker == "auto" {
-            self.auto(job.engineering())
-                .ok_or("暂无符合自动调度条件的执行端")?
-        } else {
-            &job.worker
-        };
-        if job.expected.as_ref().is_some_and(|s| s != id) {
-            return Err("执行端已变化，请重新确认".into());
+        Ok(())
+    }
+    #[cfg(test)]
+    fn choose(&self, job: &Job, agent: bool) -> Result<String> {
+        self.check(job, agent)?;
+        let plan = self.plan(job, agent, &[])?;
+        if job.expected.as_ref().is_some_and(|x| *x != plan.worker) {
+            return Err("执行端已变化".into());
         }
-        if self.info(id)["calls"].as_u64().unwrap_or(100)
-            >= self.config.caps.get(id).copied().unwrap_or(0) as u64
-        {
-            return Err("执行端今日派单已达上限".into());
-        }
-        let (model, _) = self.model(id, job)?;
-        let permit = !job.engineering() && self.credits_allowed(id, &model);
-        if !self.eligible(id, permit || (!mcp && job.confirm && job.worker != "auto")) {
-            return Err("无权限、额度不足或状态未核实".into());
-        }
-        Ok(id.to_string())
+        Ok(plan.worker)
     }
 }
 fn refresh(hub: Shared) {
@@ -457,136 +449,251 @@ fn refresh(hub: Shared) {
     });
 }
 fn dispatch(hub: Shared, job: Job, origin: &str, request_id: Option<&str>) -> Result<Value> {
+    let mut jobs = submit(
+        hub,
+        vec![(job, request_id.map(str::to_owned))],
+        origin,
+        false,
+    )?;
+    Ok(jobs.remove(0))
+}
+
+// Validate the entire batch under one lock, then reserve all quotas in one transaction.
+fn submit(
+    hub: Shared,
+    items: Vec<(Job, Option<String>)>,
+    origin: &str,
+    preview: bool,
+) -> Result<Vec<Value>> {
     let mut h = hub.lock().unwrap();
-    let mcp = origin != "Web";
-    if let Some(key) = request_id {
-        if let Some(old) = agent::prior(&h, origin, key)? {
-            return Ok(old);
+    if items.is_empty() || items.len() > 3 {
+        return Err("一次允许 1 至 3 个独立任务".into());
+    }
+    let mut existing = vec![];
+    let mut keys = std::collections::HashSet::new();
+    for (_, key) in &items {
+        if let Some(k) = key {
+            if !keys.insert(k) {
+                return Err("批次内 request_id 重复".into());
+            }
+            if let Some(v) = agent::prior(&h, origin, k)? {
+                existing.push(v)
+            }
         }
     }
-    let id = h.choose(&job, mcp)?;
-    let (model, label) = h.model(&id, &job)?;
-    let consent = (!job.engineering() && h.credits_allowed(&id, &model))
-        || (!mcp && job.confirm && job.worker != "auto");
-    let tx = h.db.transaction()?;
-    tx.execute("INSERT INTO jobs(day,time,origin,worker,kind,size,state,result,elapsed) VALUES(?,?,?,?,?,?,'running','',0)",
-        params![today(),now(),origin,id,job.kind,job.source.chars().count()])?;
-    let key = tx.last_insert_rowid();
-    if let Some(req) = request_id {
-        tx.execute(
-            "INSERT INTO requests(client,request_id,job) VALUES(?,?,?)",
-            params![origin, req, key],
-        )?;
+    if !existing.is_empty() {
+        if existing.len() == items.len() {
+            return Ok(existing);
+        }
+        return Err("批次包含历史任务，未提交新任务".into());
     }
-    tx.execute(
-        "INSERT INTO runs(job,model,label,effort) VALUES(?,?,?,?)",
-        params![key, model, label, job.effort],
-    )?;
+    if h.count()? + items.len() as u32 > h.config.daily {
+        return Err("超过今日派单上限".into());
+    }
+    let agent = origin != "Web";
+    if agent
+        && !preview
+        && items.iter().any(|(job, _)| {
+            job.worker == "auto"
+                || job.model.is_none()
+                || job.policy_version.is_none()
+                || job.budget.is_none()
+        })
+    {
+        return Err("Agent 派单需固定预览的 worker、model、budget 和 policyVersion".into());
+    }
+    // Reserve specific platforms and free-only slots before choosing flexible routes.
+    let mut order: Vec<_> = (0..items.len()).collect();
+    order.sort_by_key(|&i| {
+        let j = &items[i].0;
+        (
+            j.worker == "auto",
+            j.budget.unwrap_or(h.config.pricing.budget) != Budget::Free,
+            j.model.is_none(),
+            j.effort.is_empty(),
+            !j.engineering(),
+        )
+    });
+    let mut plans = vec![None; items.len()];
+    let mut workers = vec![];
+    for i in order {
+        let job = &items[i].0;
+        h.check(job, agent)?;
+        let plan = h.plan(job, agent, &workers)?;
+        if job.expected.as_ref().is_some_and(|x| *x != plan.worker) {
+            return Err("执行端已变化，请重新预览".into());
+        }
+        workers.push(plan.worker.clone());
+        plans[i] = Some(plan);
+    }
+    let plans: Vec<_> = plans.into_iter().flatten().collect();
+    if preview {
+        return Ok(plans.iter().map(|p| p.preview()).collect());
+    }
+    let mut replies = vec![];
+    let mut work = vec![];
+    let tx = h.db.transaction()?;
+    for ((mut job, req), plan) in items.into_iter().zip(plans) {
+        let id = &plan.worker;
+        tx.execute("INSERT INTO jobs(day,time,origin,worker,kind,size,state,result,elapsed) VALUES(?,?,?,?,?,?,'running','',0)",
+            params![today(),now(),origin,id,job.kind,job.source.chars().count()])?;
+        let key = tx.last_insert_rowid();
+        if let Some(ref k) = req {
+            tx.execute(
+                "INSERT INTO requests(client,request_id,job) VALUES(?,?,?)",
+                params![origin, k, key],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO runs(job,model,label,effort) VALUES(?,?,?,?)",
+            params![key, plan.model, plan.label, plan.effort],
+        )?;
+        tx.execute(
+            "INSERT INTO decisions(job,estimate,data) VALUES(?,?,?)",
+            params![key, plan.estimate, serde_json::to_string(&plan)?],
+        )?;
+        replies.push(json!({"id":key,"worker":id,"model":plan.model,"request_id":req,"state":"running","reused":false,"decision":plan}));
+        job.model = Some(plan.model.clone());
+        job.effort = plan.effort.clone();
+        work.push((key, job, plan));
+    }
     tx.commit()?;
-    let reply = json!({"id":key,"worker":id,"model":model,"request_id":request_id,"state":"running","reused":false});
     h.busy = true;
     drop(h);
-    let worker = id.clone();
     thread::spawn(move || {
-        let start = std::time::Instant::now();
-        let attempt = (|| -> Result<providers::Output> {
-            let v = providers::probe(&worker);
-            {
-                let mut h = hub.lock().unwrap();
-                h.observe(&worker, v);
-                h.model(&worker, &job)?;
-                if !h.eligible(&worker, consent) {
-                    return Err("派单前复查未通过，未发送正文".into());
-                }
-                if h.config.manual.contains_key(&worker) {
-                    let mut next = h.config.clone();
-                    next.manual.remove(&worker);
-                    next.version += 1;
-                    h.db.execute(
-                        "INSERT OR REPLACE INTO settings(id,data) VALUES(1,?)",
-                        [serde_json::to_string(&next)?],
-                    )?;
-                    h.config = next;
-                }
+        let sync = work.iter().any(|(_, _, p)| p.worker == "grok");
+        thread::scope(|scope| {
+            for (key, job, plan) in work {
+                let h = hub.clone();
+                scope.spawn(move || run_job(h, key, job, plan));
             }
-            providers::execute(&worker, &job.kind, &job.source, &model, &job.effort)
-        })();
-        let mut proof = None;
-        let usage = attempt
-            .as_ref()
-            .ok()
-            .filter(|_| worker == "workbuddy")
-            .map(|out| out.credits);
-        let (state, answer, tokens) = match attempt {
-            Ok(providers::Output {
-                text: answer,
-                tokens,
-                ..
-            }) if job.engineering() => {
-                let clean = answer
-                    .strip_prefix("```")
-                    .and_then(|s| s.split_once('\n'))
-                    .and_then(|(_, s)| s.strip_suffix("```"))
-                    .unwrap_or(&answer)
-                    .trim_end();
-                match providers::collect(key, &worker, &model, &job, clean) {
-                    Ok(v) => {
-                        proof = Some(v.to_string());
-                        ("done", clean.to_string(), tokens)
-                    }
-                    Err(_) => (
-                        "failed",
-                        format!("候选文件校验失败，未重试。原始结果：\n{answer}"),
-                        tokens,
-                    ),
-                }
-            }
-            Ok(out) => ("done", out.text, out.tokens),
-            Err(e) => ("failed", e.to_string(), None),
-        };
-        let mut h = hub.lock().unwrap();
-        if let Some(credits) = usage {
-            if h.db
-                .execute(
-                    "INSERT INTO codebuddy_usage(job,credits) VALUES(?,?)",
-                    params![key, credits],
-                )
-                .is_err()
-            {
-                eprintln!("CodeBuddy 用量写入失败");
-            }
-        }
-        if let Some(data) = proof {
-            if h.db
-                .execute("UPDATE runs SET proof=? WHERE job=?", params![data, key])
-                .is_err()
-            {
-                eprintln!("交付记录写入失败")
-            }
-        }
-        if h.db
-            .execute(
-                "UPDATE jobs SET state=?,result=?,elapsed=?,tokens=? WHERE id=?",
-                params![
-                    state,
-                    answer,
-                    start.elapsed().as_millis() as i64,
-                    tokens,
-                    key
-                ],
-            )
-            .is_err()
-        {
-            eprintln!("结果保存失败")
-        }
-        h.busy = false;
-        if worker == "grok" {
-            h.probes["grok"]["checked"] = json!(0);
-            drop(h);
+        });
+        hub.lock().unwrap().busy = false;
+        if sync {
             refresh(hub)
         }
     });
-    Ok(reply)
+    Ok(replies)
+}
+
+fn run_job(hub: Shared, key: i64, job: Job, plan: routing::Plan) {
+    let routing::Plan {
+        worker,
+        model,
+        consent,
+        ..
+    } = plan;
+    let start = std::time::Instant::now();
+    let attempt = (|| -> Result<providers::Output> {
+        let v = executor::probe(&worker);
+        {
+            let mut h = hub.lock().unwrap();
+            h.observe(&worker, v);
+            h.model(&worker, &job)?;
+            if !h.eligible(&worker, consent) || (model == routing::FREE && !h.free_active()) {
+                return Err("派单前复查未通过，未发送正文".into());
+            }
+            if h.config.manual.contains_key(&worker) {
+                let mut next = h.config.clone();
+                next.manual.remove(&worker);
+                next.version += 1;
+                h.db.execute(
+                    "INSERT OR REPLACE INTO settings(id,data) VALUES(1,?)",
+                    [serde_json::to_string(&next)?],
+                )?;
+                h.config = next;
+            }
+        }
+        executor::execute(&worker, &job.kind, &job.source, &model, &job.effort)
+    })();
+    let mut proof = None;
+    let usage = attempt
+        .as_ref()
+        .ok()
+        .filter(|_| worker == "workbuddy")
+        .map(|out| out.credits);
+    let (state, answer, tokens) = match attempt {
+        Ok(providers::Output {
+            text: answer,
+            tokens,
+            ..
+        }) if job.engineering() => {
+            let clean = answer
+                .strip_prefix("```")
+                .and_then(|s| s.split_once('\n'))
+                .and_then(|(_, s)| s.strip_suffix("```"))
+                .unwrap_or(&answer)
+                .trim_end();
+            match providers::collect(key, &worker, &model, &job, clean) {
+                Ok(v) => {
+                    proof = Some(v.to_string());
+                    ("done", clean.to_string(), tokens)
+                }
+                Err(_) => (
+                    "failed",
+                    format!("候选文件校验失败，未重试。原始结果：\n{answer}"),
+                    tokens,
+                ),
+            }
+        }
+        Ok(out) => ("done", out.text, out.tokens),
+        Err(e) => ("failed", e.to_string(), None),
+    };
+    let mut h = hub.lock().unwrap();
+    if let Some(credits) = usage {
+        if h.db
+            .execute(
+                "INSERT INTO codebuddy_usage(job,credits) VALUES(?,?)",
+                params![key, credits],
+            )
+            .is_err()
+        {
+            eprintln!("CodeBuddy 用量写入失败");
+        }
+    }
+    if let Some(data) = proof {
+        if h.db
+            .execute("UPDATE runs SET proof=? WHERE job=?", params![data, key])
+            .is_err()
+        {
+            eprintln!("交付记录写入失败")
+        }
+    }
+    if h.db
+        .execute(
+            "UPDATE jobs SET state=?,result=?,elapsed=?,tokens=? WHERE id=?",
+            params![
+                state,
+                answer,
+                start.elapsed().as_millis() as i64,
+                tokens,
+                key
+            ],
+        )
+        .is_err()
+    {
+        eprintln!("结果保存失败")
+    }
+    if worker == "grok" {
+        h.probes["grok"]["checked"] = json!(0);
+    }
+    if model == routing::FREE && (usage != Some(Some(0.)) || state != "done") {
+        if usage.flatten().is_none() {
+            let _ =
+                h.db.execute("UPDATE decisions SET estimate=NULL WHERE job=?", [key]);
+        }
+        h.config.pricing.free_until = 0;
+        h.config.version += 1;
+        if h.db
+            .execute(
+                "UPDATE settings SET data=? WHERE id=1",
+                [json!(h.config).to_string()],
+            )
+            .is_err()
+        {
+            eprintln!("限免状态写入失败");
+        }
+    }
 }
 fn api(hub: Shared, path: &str, body: &str) -> Result<Value> {
     match path {
@@ -595,6 +702,12 @@ fn api(hub: Shared, path: &str, body: &str) -> Result<Value> {
         "/api/connection" => Ok(agent::connection()),
         "/api/state" => hub.lock().unwrap().state(),
         "/api/analytics" => hub.lock().unwrap().analytics(),
+        "/api/preview" => {
+            let job: Job = serde_json::from_str(body)?;
+            let h = hub.lock().unwrap();
+            h.check(&job, false)?;
+            Ok(h.plan(&job, false, &[])?.preview())
+        }
         "/api/refresh" => {
             refresh(hub);
             Ok(json!({}))
@@ -607,6 +720,16 @@ fn api(hub: Shared, path: &str, body: &str) -> Result<Value> {
             let mut h = hub.lock().unwrap();
             if h.config.version != cfg.version {
                 return Err("策略已更新，请刷新页面后重试".into());
+            }
+            if cfg.pricing.free_until != 0
+                && cfg.pricing.free_until != h.config.pricing.free_until
+                && (cfg.pricing.free_until <= now() + 120
+                    || h.probes["workbuddy"]["online"] != true
+                    || !h.probes["workbuddy"]["models"]
+                        .as_array()
+                        .is_some_and(|ms| ms.iter().any(|m| m["id"] == routing::FREE)))
+            {
+                return Err("请检查限免目录和到期时间，至少预留两分钟".into());
             }
             for id in IDS[1..].iter().copied() {
                 if cfg.models[id] != h.config.models[id]
@@ -688,7 +811,7 @@ fn handle(mut req: Request, hub: Shared) {
         || (path.starts_with("/api/")
             && (req.method().as_str() != "POST"
                 || header("X-AI-Hub") != "local"
-                || req.body_length().unwrap_or(99999) > 50000))
+                || req.body_length().is_none_or(|size| size > 131072)))
     {
         let _ = req.respond(Response::empty(403));
         return;

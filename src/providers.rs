@@ -411,6 +411,7 @@ pub(super) fn codebuddy_output(raw: &str, model: &str) -> Result<Output> {
     })
 }
 
+#[cfg(not(test))]
 pub fn execute(
     worker: &str,
     kind: &str,
