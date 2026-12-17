@@ -1,6 +1,10 @@
 # 换机接入 · AI Hub
 
-适用于 Windows x64。解压到固定目录，以下命令在该目录的 PowerShell 7 中运行。源码版先按 README 构建。新电脑需单独安装并登录所用平台的官方 CLI，或启动自己的 WorkBuddy 本机服务。没有这些执行端也可以检查管理器。工程候选归档需要 Node.js 22 或更高版本。
+适用于 Windows x64。解压到固定目录，以下命令在该目录的 PowerShell 7 中运行。源码版先按 README 构建。新电脑需单独安装并登录所用平台的官方 CLI。没有这些执行端也可以检查管理器。工程候选归档需要 Node.js 22 或更高版本。
+
+WorkBuddy 节点使用官方 CodeBuddy Code CLI，需要 Node.js 22+。运行 `npm.cmd install -g @tencent-ai/codebuddy-code`，然后运行 `codebuddy.cmd`，国内账号选择 Chinese Site 登录。使用的是 CLI 单独授权，桌面端登录不能代替。无需启动 8787 服务。
+
+在「模型管理」确认 WorkBuddy 默认模型，用非敏感短文本指定该模型完成首单后，才能参与自动调度。首次验证是实际调用，可能消耗积分。CLI 只提供已上报消耗，可扣通用积分，未提供实时账户余额。
 
 ## 本地 Agent
 

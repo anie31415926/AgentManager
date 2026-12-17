@@ -12,7 +12,7 @@ Codex 决定方案、画面、任务拆解并做最终审查。工作台允许�
 
 ## 选择模型
 
-在「模型管理」中按平台搜索模型名称或 ID，点星标修改该平台的默认值，点「派单」只覆盖当前任务。「新建任务」也可以单独指定，切换具体模型会固定对应平台。豆包支持按模型选择推理强度。任务历史记录请求的 ID；平台 Auto 实际路由到的底层模型可能不公开。离线 WorkBuddy 目录仅供预选，派单前必须重新在线核对。默认模型从在线目录消失时不会静默换模型。
+在「模型管理」中按平台搜索模型名称或 ID，点星标修改该平台的默认值，点「派单」只覆盖当前任务。「新建任务」也可以单独指定，切换具体模型会固定对应平台。豆包支持按模型选择推理强度。任务历史记录请求的 ID；平台 Auto 实际路由到的底层模型可能不公开。模型目录不代表账户授权，派单前重新核对 ID，默认模型从目录消失时不会静默换模型。
 
 通过 `hub_models` 按平台查询可选模型与推理强度，`hub_preview` 预览调度（不推理），`hub_dispatch` 支持指定 worker、model 和 effort，必须带唯一 request_id。工程类型为 tests、annotate、fixtures；`hub_result` 返回 proof 交付证据。
 
@@ -26,7 +26,7 @@ Codex 决定方案、画面、任务拆解并做最终审查。工作台允许�
 - **Grok**：使用官方订阅 CLI 的 usage --json，每 5 分钟刷新，显示周剩余、重置时间和额外计费状态。只开放在线目录中的 grok-4.7、grok-4.6、grok-4.5，不传 API Key。**用量可能延迟，保护线不是硬性消费上限**。请在 [Grok 账户管理](https://grok.com/dashboard) 核对并按需关闭超额付费。
 - **Codex**：只读取最近活动的本地会话中 token_count 统计字段，包含缓存输入；不等于本月计费或订阅剩余。若本机没有相应数据则不推算余额。主控身份不依赖独立 Codex CLI 登录。
 - **豆包**：调用已安装的官方 doubao.exe，验证 auth status --verify，以 model list --json 读取模型。文本经标准输入传入，保持 ask_always。
-- **WorkBuddy**：对接已有本机兼容服务，默认 `127.0.0.1:8787/v1`。本仓库不包含该服务、平台授权或代理实现。离线时可选用程序旁的 `workbuddy.local.json` 作预选目录（`{"models":[{"id":"model-id","name":"Model"}]}`）。
+- **WorkBuddy**：保留 `workbuddy` 调度标识，实际运行腾讯官方 [CodeBuddy Code CLI](https://www.codebuddy.cn/docs/cli/quickstart)，不连接原来的本地代理。读取 `--help` 提供的固定模型 ID，排除自定义前缀及自动路由别名；目录可读不等于已登录。只有当前默认模型最近一次经工作台 CLI 调用成功后才参与自动选择，指定模型派单仍受额度规则约束。推理使用独立临时目录、标准输入、禁用内置工具和 MCP、单轮无会话持久化。输出必须报告所选模型。按 [CLI 用量快照](https://www.codebuddy.cn/docs/cli/stream-json-turn-usage) 记录实际已知积分，不重复累计阶段事件；Tokens 含缓存。记录仅含管理器派单，不代表账户余额，调用可消耗通用积分；具体扣减明细以平台账单为准，不将活动额度与通用积分合并。
 - 豆包和 WorkBuddy 可在节点详情手填剩余及重置时间；单独勾选授权才参与一次自动调度。无论手动或自动，派单前清除该手填值，避免重复使用。平台未上报的 Tokens 不做估算。用量分析中 Grok 每小时显示最后一次采样，仅展示最近 7 天内的当前周期；日均可用是高于保护线部分除以剩余天数（最少按一天），不是花费承诺。
 
 ## 本地 Agent
@@ -52,4 +52,4 @@ Copy-Item .\target\release\ai-hub.exe .\AI-Hub.exe
 
 ## 可选环境变量
 
-服务启动时读取。`AI_HUB_GROK`、`AI_HUB_DOUBAO`、`AI_HUB_NODE` 指定可信可执行文件绝对路径，默认搜索安装目录及 PATH。`AI_HUB_WORKBUDDY_PORT` 只接受本机端口，`AI_HUB_WORKBUDDY_CATALOG` 指向离线模型目录文件。`CODEX_HOME` 可指定 Codex 数据目录。不要把密钥或登录态写入仓库。
+服务启动时读取。`AI_HUB_GROK`、`AI_HUB_DOUBAO`、`AI_HUB_NODE` 指定可信可执行文件绝对路径，默认搜索安装目录及 PATH。`AI_HUB_CODEBUDDY` 可指定官方 npm 包中 `bin/codebuddy` 的绝对路径（不是 `.cmd` 包装器），默认使用 `NPM_CONFIG_PREFIX` 或 `%APPDATA%\npm` 下的全局安装。`CODEX_HOME` 可指定 Codex 数据目录。不要把密钥或登录态写入仓库。

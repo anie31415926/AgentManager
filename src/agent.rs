@@ -87,7 +87,7 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
             let h = hub.lock().unwrap();
             let v = h.info(id);
             Ok(
-                json!({"worker":id,"online":v["online"],"snapshot":v["localCatalog"]==true,"default":h.config.models[id],"models":v["models"]}),
+                json!({"worker":id,"online":v["online"],"snapshot":false,"transport":v["transport"],"defaultVerified":v["verified"],"default":h.config.models[id],"models":v["models"]}),
             )
         }
         "jobs" => {

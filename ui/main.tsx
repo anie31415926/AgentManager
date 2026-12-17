@@ -85,7 +85,7 @@ const descriptions = {
   codex: "Codex Desktop · 本地统计",
   grok: "Grok CLI · Premium",
   doubao: "Doubao CLI · 官方客户端",
-  workbuddy: "WorkBuddy · 本地服务",
+  workbuddy: "CodeBuddy Code · 官方 CLI",
 };
 const formatter = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit",
@@ -139,7 +139,9 @@ function Status({ id, p }) {
         : id === "codex"
           ? "主控"
           : id === "workbuddy"
-            ? "可连接"
+            ? p.verified
+              ? "已验证"
+              : "待验证"
             : "在线";
   return (
     <span
@@ -234,9 +236,11 @@ function Stat({ id, d, open }) {
           : "暂无会话用量"
         : !p.online
           ? id === "workbuddy"
-            ? "本地服务未连接"
+            ? "未检测到 CodeBuddy CLI"
             : "等待额度核验"
-          : "订阅额度未提供";
+          : id === "workbuddy" && p.creditsToday != null
+            ? "今日派单消耗 " + Number(p.creditsToday.toFixed(5)) + " 积分"
+            : "订阅额度未提供";
   return (
     <button
       className={"stat " + id}
@@ -628,6 +632,13 @@ function ModelInfo({ id, d, close, save }) {
     ],
   ];
   if (p.reset) rows.push(["额度重置", fmt(p.reset)]);
+  if (id === "workbuddy")
+    rows.push([
+      "今日已上报消耗",
+      p.creditsToday == null
+        ? "未提供"
+        : Number(p.creditsToday.toFixed(5)) + " 积分",
+    ]);
   if (id === "codex" && p.tokens)
     rows.push(
       ["最近会话累计", p.tokens.toLocaleString() + " Tokens"],
@@ -689,8 +700,12 @@ function ModelInfo({ id, d, close, save }) {
           )}
           {id === "workbuddy" && (
             <p className="notice">
-              {p.endpoint} ·{" "}
-              {p.localCatalog ? "本机目录，未在线验证" : "本地兼容接口"}
+              {!p.online
+                ? "未读取到 CodeBuddy CLI 模型目录"
+                : p.verified
+                  ? "默认模型最近一次调用成功"
+                  : "默认模型尚未通过调用验证，暂不自动派单"}
+              。调用可扣除通用积分，已上报消耗不代表账户余额。
             </p>
           )}
           {id === "grok" && p.billing === "unlimited" && (
@@ -965,8 +980,8 @@ function Library({ d, save, edit, show }) {
           <b>{names[id]}</b>
           <Status id={id} p={p} />
           <small>
-            {p.localCatalog
-              ? "本地快照 · 账号权限未核验"
+            {id === "workbuddy" && p.online
+              ? "CodeBuddy CLI 目录"
               : id === "grok"
                 ? "仅 Grok 自有模型"
                 : p.online
@@ -1183,6 +1198,7 @@ function Composer({ d, close, submitted, report, initial }) {
                 onChange={(e) => setConfirm(e.target.checked)}
               />
               非实时余额，确认使用 {names[target]} 一次
+              {target === "workbuddy" ? "（可扣通用积分）" : ""}
             </label>
           ) : target === "grok" ? (
             <p className="notice">
@@ -1193,7 +1209,10 @@ function Composer({ d, close, submitted, report, initial }) {
                 : ""}
             </p>
           ) : credit ? (
-            <p className="notice">普通任务 · 余额未提供 · 计入每日派单上限</p>
+            <p className="notice">
+              {target === "workbuddy" ? "通用积分计费" : "普通任务"} ·
+              余额未提供 · 计入每日派单上限
+            </p>
           ) : null}
         </div>
         <footer>
@@ -1237,6 +1256,7 @@ function Result({ id, d, close, report }) {
             <span>
               #{j.id} · {fmt(j.at)} · {j.size} 字
               {j.tokens ? " · " + j.tokens + " Tokens" : ""}
+              {r?.credits != null ? " · " + r.credits + " 积分" : ""}
             </span>
             <b>{taskState(j)}</b>
           </div>
@@ -1409,6 +1429,7 @@ function Analytics({ d }) {
                   "完成",
                   "原文字数",
                   "已上报 Tokens",
+                  "已上报积分",
                 ].map((t) => (
                   <th key={t}>{t}</th>
                 ))}
@@ -1428,6 +1449,11 @@ function Analytics({ d }) {
                   <td>{j.done}</td>
                   <td>{j.size}</td>
                   <td>{j.tokens ?? "未提供"}</td>
+                  <td>
+                    {j.credits == null
+                      ? "未提供"
+                      : Number(j.credits.toFixed(5))}
+                  </td>
                 </tr>
               ))}
             </tbody>

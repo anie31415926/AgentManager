@@ -136,6 +136,7 @@ impl Hub {
     fn open(db: Connection) -> Result<Self> {
         db.execute_batch("CREATE TABLE IF NOT EXISTS snapshots(at INTEGER PRIMARY KEY, quota REAL, resets INTEGER, cost INTEGER);
         CREATE TABLE IF NOT EXISTS requests(client TEXT,request_id TEXT,job INTEGER UNIQUE,PRIMARY KEY(client,request_id));
+        CREATE TABLE IF NOT EXISTS codebuddy_usage(job INTEGER PRIMARY KEY,credits REAL);
         CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,data TEXT);
         CREATE TABLE IF NOT EXISTS runs(job INTEGER PRIMARY KEY, model TEXT NOT NULL, label TEXT NOT NULL, effort TEXT, proof TEXT);
         CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY,day TEXT,time INTEGER,origin TEXT,worker TEXT,kind TEXT,size INTEGER,state TEXT,result TEXT,elapsed INTEGER,tokens INTEGER);
@@ -202,17 +203,23 @@ impl Hub {
         self.probes[id] = v;
     }
     fn analytics(&self) -> Result<Value> {
-        let mut stmt=self.db.prepare("SELECT day,worker,count(*),sum(state='done'),sum(size),sum(tokens) FROM jobs WHERE day>=? GROUP BY day,worker ORDER BY day DESC")?;
+        let mut stmt=self.db.prepare("SELECT day,worker,count(*),sum(state='done'),sum(size),sum(tokens),sum(credits) FROM jobs LEFT JOIN codebuddy_usage ON jobs.id=codebuddy_usage.job WHERE day>=? GROUP BY day,worker ORDER BY day DESC")?;
         let from = (Local::now() - chrono::Duration::days(29))
             .format("%Y-%m-%d")
             .to_string();
-        let days=stmt.query_map([from],|r|Ok(json!({"day":r.get::<_,String>(0)?,"worker":r.get::<_,String>(1)?,"calls":r.get::<_,i64>(2)?,"done":r.get::<_,i64>(3)?,"size":r.get::<_,i64>(4)?,"tokens":r.get::<_,Option<i64>>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let days=stmt.query_map([from],|r|Ok(json!({"day":r.get::<_,String>(0)?,"worker":r.get::<_,String>(1)?,"calls":r.get::<_,i64>(2)?,"done":r.get::<_,i64>(3)?,"size":r.get::<_,i64>(4)?,"tokens":r.get::<_,Option<i64>>(5)?,"credits":r.get::<_,Option<f64>>(6)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut stmt=self.db.prepare("SELECT max(at),quota,resets FROM snapshots WHERE at>=? GROUP BY at/3600,resets ORDER BY max(at)")?;
         let samples=stmt.query_map([now()-7*86400],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"left":r.get::<_,f64>(1)?,"reset":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!({"days":days,"samples":samples}))
     }
     fn info(&self, id: &str) -> Value {
         let mut v = self.probes.get(id).cloned().unwrap_or_else(|| json!({}));
+        if id == "workbuddy" && v["transport"] == "codebuddy-cli" {
+            v["verified"]=json!(self.db.query_row(
+                "SELECT state='done' AND codebuddy_usage.job IS NOT NULL FROM jobs JOIN runs ON runs.job=jobs.id LEFT JOIN codebuddy_usage ON codebuddy_usage.job=jobs.id WHERE worker='workbuddy' AND model=? AND state!='running' ORDER BY jobs.id DESC LIMIT 1",
+                [&self.config.models[id]], |r| r.get::<_,bool>(0)).unwrap_or(false));
+            v["creditsToday"]=json!(self.db.query_row("SELECT sum(credits) FROM codebuddy_usage JOIN jobs ON jobs.id=codebuddy_usage.job WHERE day=?", [today()],|r| r.get::<_,Option<f64>>(0)).unwrap_or(None));
+        }
         v["calls"] = json!(self
             .db
             .query_row(
@@ -305,6 +312,7 @@ impl Hub {
                 let m = &self.config.models[*id];
                 let credit = !engineering && self.credits_allowed(id, m);
                 self.eligible(id, credit)
+                    && self.info(id)["verified"] != false
                     && self.probes[*id]["models"]
                         .as_array()
                         .is_some_and(|a| a.iter().any(|x| x["id"] == m.as_str()))
@@ -333,9 +341,9 @@ impl Hub {
     }
     fn result(&self, id: i64, owner: Option<&str>) -> Result<Value> {
         Ok(self.db.query_row(
-            "SELECT state,result,origin,model,proof,effort FROM jobs LEFT JOIN runs ON jobs.id=runs.job WHERE id=? AND (? IS NULL OR origin=?)",
+            "SELECT state,result,origin,model,proof,effort,tokens,credits FROM jobs LEFT JOIN runs ON jobs.id=runs.job LEFT JOIN codebuddy_usage ON jobs.id=codebuddy_usage.job WHERE id=? AND (? IS NULL OR origin=?)",
             params![id,owner,owner],
-            |r| Ok(json!({"state":r.get::<_,String>(0)?,"text":r.get::<_,String>(1)?,"model":r.get::<_,Option<String>>(3)?,"proof":r.get::<_,Option<String>>(4)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),"effort":r.get::<_,Option<String>>(5)?})),
+            |r| Ok(json!({"state":r.get::<_,String>(0)?,"text":r.get::<_,String>(1)?,"model":r.get::<_,Option<String>>(3)?,"proof":r.get::<_,Option<String>>(4)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),"effort":r.get::<_,Option<String>>(5)?,"tokens":r.get::<_,Option<i64>>(6)?,"credits":r.get::<_,Option<f64>>(7)?})),
         )?)
     }
     fn choose(&self, job: &Job, mcp: bool) -> Result<String> {
@@ -439,7 +447,7 @@ fn dispatch(hub: Shared, job: Job, origin: &str, request_id: Option<&str>) -> Re
     let worker = id.clone();
     thread::spawn(move || {
         let start = std::time::Instant::now();
-        let attempt = (|| -> Result<(String, Value)> {
+        let attempt = (|| -> Result<providers::Output> {
             let v = providers::probe(&worker);
             {
                 let mut h = hub.lock().unwrap();
@@ -462,8 +470,17 @@ fn dispatch(hub: Shared, job: Job, origin: &str, request_id: Option<&str>) -> Re
             providers::execute(&worker, &job.kind, &job.source, &model, &job.effort)
         })();
         let mut proof = None;
+        let usage = attempt
+            .as_ref()
+            .ok()
+            .filter(|_| worker == "workbuddy")
+            .map(|out| out.credits);
         let (state, answer, tokens) = match attempt {
-            Ok((answer, n)) if job.engineering() => {
+            Ok(providers::Output {
+                text: answer,
+                tokens,
+                ..
+            }) if job.engineering() => {
                 let clean = answer
                     .strip_prefix("```")
                     .and_then(|s| s.split_once('\n'))
@@ -473,27 +490,30 @@ fn dispatch(hub: Shared, job: Job, origin: &str, request_id: Option<&str>) -> Re
                 match providers::collect(key, &worker, &model, &job, clean) {
                     Ok(v) => {
                         proof = Some(v.to_string());
-                        ("done", clean.to_string(), n.as_i64())
+                        ("done", clean.to_string(), tokens)
                     }
                     Err(_) => (
                         "failed",
                         format!("候选文件校验失败，未重试。原始结果：\n{answer}"),
-                        n.as_i64(),
+                        tokens,
                     ),
                 }
             }
-            Ok((answer, n)) => ("done", answer, n.as_i64()),
-            Err(e) => (
-                "failed",
-                if worker == "workbuddy" {
-                    "本地服务不可用，请检查授权和接口状态".to_owned()
-                } else {
-                    e.to_string()
-                },
-                None,
-            ),
+            Ok(out) => ("done", out.text, out.tokens),
+            Err(e) => ("failed", e.to_string(), None),
         };
         let mut h = hub.lock().unwrap();
+        if let Some(credits) = usage {
+            if h.db
+                .execute(
+                    "INSERT INTO codebuddy_usage(job,credits) VALUES(?,?)",
+                    params![key, credits],
+                )
+                .is_err()
+            {
+                eprintln!("CodeBuddy 用量写入失败");
+            }
+        }
         if let Some(data) = proof {
             if h.db
                 .execute("UPDATE runs SET proof=? WHERE job=?", params![data, key])

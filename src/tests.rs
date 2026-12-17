@@ -217,6 +217,59 @@ fn agent_recovery_and_separation() {
     assert_eq!(hub.lock().unwrap().count().unwrap(), 1);
 }
 #[test]
+fn codebuddy_cli_catalog_and_snapshot() {
+    let models=providers::codebuddy_models("  --model <model>  Currently supported: (deepseek-v4.1-flash, custom-local:test, auto, deepseek-v4.1-flash, next-model)\n  --other").unwrap();
+    assert_eq!(models.len(), 2);
+    assert!(
+        providers::codebuddy_models("--model <model> No models\n  --other supported: (oops)")
+            .is_err()
+    );
+    let stage = json!({"type":"system","_meta":{"codebuddy.ai/turnUsage":{"kind":"stage","total":{"creditStatus":"known","credits":0.06}}}});
+    let snap = json!({"type":"system","_meta":{"codebuddy.ai/turnUsage":{"kind":"snapshot","total":{"creditStatus":"known","credits":0.12}}}});
+    let result = json!({"type":"result","subtype":"success","is_error":false,"result":"Hello","modelUsage":{"next-model":{}},"usage":{"input_tokens":7,"output_tokens":3,"cache_creation_input_tokens":1,"cache_read_input_tokens":2}});
+    let out =
+        providers::codebuddy_output(&format!("{stage}\n{snap}\n{result}"), "next-model").unwrap();
+    assert_eq!(out.tokens, Some(13));
+    assert_eq!(out.credits, Some(0.12));
+    assert_eq!(
+        providers::codebuddy_output(&format!("{stage}\n{result}"), "next-model")
+            .unwrap()
+            .credits,
+        None
+    );
+    assert!(providers::codebuddy_output(&result.to_string(), "other").is_err());
+    assert!(providers::codebuddy_output("", "next-model").is_err());
+    assert!(providers::codebuddy_output("Authentication required", "next-model").is_err());
+}
+#[test]
+fn codebuddy_auto_requires_verified_default() {
+    let mut h = sample();
+    h.config.enabled.insert("doubao".into(), false);
+    h.probes["workbuddy"]["transport"] = json!("codebuddy-cli");
+    h.probes["workbuddy"]["left"] = Value::Null;
+    assert_eq!(h.auto(false), Some("grok"));
+    assert!(h.choose(&job("workbuddy"), true).is_ok());
+    h.db.execute(
+        "INSERT INTO jobs(id,day,state,worker,origin,size) VALUES(11,?,'done','workbuddy','Web',5)",
+        [today()],
+    )
+    .unwrap();
+    h.db.execute(
+        "INSERT INTO runs(job,model,label) VALUES(11,?,'Flash')",
+        [providers::default_model("workbuddy")],
+    )
+    .unwrap();
+    assert_eq!(h.auto(false), Some("grok"));
+    h.db.execute("INSERT INTO codebuddy_usage VALUES(11,0.125)", [])
+        .unwrap();
+    assert_eq!(h.info("workbuddy")["creditsToday"], 0.125);
+    assert_eq!(h.analytics().unwrap()["days"][0]["credits"], 0.125);
+    assert_eq!(h.auto(false), Some("workbuddy"));
+    h.db.execute("UPDATE jobs SET state='failed' WHERE id=11", [])
+        .unwrap();
+    assert_eq!(h.auto(false), Some("grok"));
+}
+#[test]
 fn embedded_collection() {
     if !providers::engineering_ready() {
         return;
