@@ -1,5 +1,22 @@
 # 换机接入 · AI Hub
 
+## 交给新机器上的 Agent
+
+可直接说：“请从 https://github.com/anie31415926/AgentManager 安装 AI Hub，检查依赖与登录，只给我指定的项目接入主动调度。需要扫码或浏览器授权时提醒我，不代为登录，不做付费测试。”
+
+以下在 AI Hub 目录用 PowerShell 7 执行，先核对代码和目标路径：
+
+```powershell
+.\Setup.ps1
+.\Setup.ps1 -Register -Project 'D:\实际项目目录'
+```
+
+第一行检查已有安装、MCP 和各平台状态，必要时启动管理器，不派单。源码首次运行加 `-Build`（Node.js 22+、稳定版 Rust、Windows C++ 构建工具）。`-InstallCodeBuddy` 可选安装腾讯官方 npm 包。豆包与 Grok 如缺失，需先通过各自官方渠道安装；登录分别运行 `doubao auth login` 和 `grok login`，豆包若不在 PATH 可使用 `& "$env:LOCALAPPDATA\doubao_cli\app\current\doubao.exe" auth login`。由用户在各自的终端或浏览器完成授权，不复制凭据。登录后在工作台同步并重查，CLI 目录可读不代表已登录。
+
+第二行仅在获得目标项目授权后执行。`-Register` 注册本机 Codex MCP，遇到已有不同注册会停止；`-Project` 在指定项目追加带标识的 AGENTS.md 段并安装项目级 Skill，不覆盖同名差异内容、不修改全局 Agent 指令。只注册不安装规则可省略 `-Project`。重启 Codex，在目标项目新会话里检查七个工具。取消主动提示时移除该项目的 ai-hub 标识段和由脚本新增的 Skill 即可。规则只提示 Agent 判断，不保证每次使用。
+
+任务完成后独立核验，按实际采用情况调用 `hub_review` 或 `.\AI-Hub.exe --client editor review 17 edited`。可选值为 accepted、edited、rejected、unrated；任务编号及客户端须与提交时一致。预览的 reviews30d 为同一模型、同一任务类型的近 30 天样本，空值表示暂无评价。
+
 适用于 Windows x64。解压到固定目录，以下命令在该目录的 PowerShell 7 中运行。源码版先按 README 构建。新电脑需单独安装并登录所用平台的官方 CLI。没有这些执行端也可以检查管理器。工程候选归档需要 Node.js 22 或更高版本。
 
 WorkBuddy 节点使用官方 CodeBuddy Code CLI，需要 Node.js 22+。运行 `npm.cmd install -g @tencent-ai/codebuddy-code`，然后运行 `codebuddy.cmd`，国内账号选择 Chinese Site 登录。使用的是 CLI 单独授权，桌面端登录不能代替。无需启动 8787 服务。

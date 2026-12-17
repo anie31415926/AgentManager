@@ -96,6 +96,7 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
             let rows=stmt.query_map([origin],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"at":r.get::<_,i64>(1)?,"kind":r.get::<_,String>(2)?,"worker":r.get::<_,String>(3)?,"state":r.get::<_,String>(4)?,"model":r.get::<_,String>(5)?,"request_id":r.get::<_,Option<String>>(6)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(json!({"client":client,"jobs":rows}))
         }
+        "review" => hub.lock().unwrap().review(&args, Some(&origin)),
         "result" => {
             let id = args["id"].as_i64().ok_or("需要任务编号")?;
             hub.lock()
@@ -128,8 +129,9 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
                 let h = hub.lock().unwrap();
                 let worker = h.choose(&job, true)?;
                 let (model, label) = h.model(&worker, &job)?;
+                let history = h.reviews(Some((&worker, &model, &job.kind)))?.pop();
                 Ok(
-                    json!({"sent":false,"worker":worker,"model":model,"label":label,"kind":job.kind,"effort":job.effort,"review":"Codex","policyVersion":h.config.version}),
+                    json!({"sent":false,"worker":worker,"model":model,"label":label,"kind":job.kind,"effort":job.effort,"review":"Codex","reviews30d":history,"policyVersion":h.config.version}),
                 )
             } else {
                 dispatch(hub, job, &origin, reqid)
@@ -239,6 +241,7 @@ pub fn invoke(client: &str, op: &str, args: Value) -> Result<Value> {
     Ok(v)
 }
 fn usage() {
+    println!("Review: AI-Hub.exe [--client NAME] review ID accepted|edited|rejected|unrated");
     println!("AI Hub {VERSION} (Windows x64)\nAI-Hub.exe [--client NAME] COMMAND\n  doctor | status | models WORKER | jobs | result ID [WAIT_SECONDS]\n  preview | dispatch        Read one UTF-8 JSON task on stdin\n  mcp                       Start stdio MCP\n  mcp-config                Print MCP configuration for this location\n  export-policy             Print portable policy without manual balances\n  serve                     Run the dashboard on http://{ADDR}");
 }
 fn action(client: &str, op: &str, rest: &[String]) -> Result<Value> {
@@ -260,6 +263,9 @@ fn action(client: &str, op: &str, rest: &[String]) -> Result<Value> {
         }
         "doctor" | "status" | "jobs" => json!({}),
         "models" => json!({"worker":rest.first()}),
+        "review" => {
+            json!({"id":rest.first().ok_or("需要任务编号")?.parse::<i64>()?,"verdict":rest.get(1)})
+        }
         "result" => {
             json!({"id":rest.first().ok_or("需要任务编号")?.parse::<i64>()?,"wait":rest.get(1).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(0)})
         }

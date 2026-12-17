@@ -137,6 +137,7 @@ impl Hub {
         db.execute_batch("CREATE TABLE IF NOT EXISTS snapshots(at INTEGER PRIMARY KEY, quota REAL, resets INTEGER, cost INTEGER);
         CREATE TABLE IF NOT EXISTS requests(client TEXT,request_id TEXT,job INTEGER UNIQUE,PRIMARY KEY(client,request_id));
         CREATE TABLE IF NOT EXISTS codebuddy_usage(job INTEGER PRIMARY KEY,credits REAL);
+        CREATE TABLE IF NOT EXISTS reviews(job INTEGER PRIMARY KEY,verdict TEXT NOT NULL,reviewer TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,data TEXT);
         CREATE TABLE IF NOT EXISTS runs(job INTEGER PRIMARY KEY, model TEXT NOT NULL, label TEXT NOT NULL, effort TEXT, proof TEXT);
         CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY,day TEXT,time INTEGER,origin TEXT,worker TEXT,kind TEXT,size INTEGER,state TEXT,result TEXT,elapsed INTEGER,tokens INTEGER);
@@ -210,7 +211,47 @@ impl Hub {
         let days=stmt.query_map([from],|r|Ok(json!({"day":r.get::<_,String>(0)?,"worker":r.get::<_,String>(1)?,"calls":r.get::<_,i64>(2)?,"done":r.get::<_,i64>(3)?,"size":r.get::<_,i64>(4)?,"tokens":r.get::<_,Option<i64>>(5)?,"credits":r.get::<_,Option<f64>>(6)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut stmt=self.db.prepare("SELECT max(at),quota,resets FROM snapshots WHERE at>=? GROUP BY at/3600,resets ORDER BY max(at)")?;
         let samples=stmt.query_map([now()-7*86400],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"left":r.get::<_,f64>(1)?,"reset":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(json!({"days":days,"samples":samples}))
+        Ok(json!({"days":days,"samples":samples,"reviews":self.reviews(None)?}))
+    }
+    fn review(&self, data: &Value, owner: Option<&str>) -> Result<Value> {
+        let id = data["id"].as_i64().ok_or("缺少任务编号")?;
+        let verdict = data["verdict"].as_str().ok_or("缺少评价")?;
+        if !matches!(verdict, "accepted" | "edited" | "rejected" | "unrated") {
+            return Err("无效的评价".into());
+        }
+        let allowed:bool=self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs LEFT JOIN reviews ON reviews.job=jobs.id
+             WHERE id=? AND state='done' AND result!='' AND (? IS NULL OR (origin=? AND COALESCE(reviewer,'')!='Web')))",
+             params![id,owner,owner], |r|r.get(0))?;
+        if !allowed {
+            return Err("只能评价有结果的已完成任务，Agent 不能修改他人或工作台的评价".into());
+        }
+        if verdict == "unrated" {
+            self.db.execute("DELETE FROM reviews WHERE job=?", [id])?;
+        } else {
+            self.db.execute(
+                "INSERT OR REPLACE INTO reviews(job,verdict,reviewer) VALUES(?,?,?)",
+                params![id, verdict, owner.unwrap_or("Web")],
+            )?;
+        }
+        Ok(json!({"id":id,"verdict":verdict}))
+    }
+    fn reviews(&self, route: Option<(&str, &str, &str)>) -> Result<Vec<Value>> {
+        let from = (Local::now() - chrono::Duration::days(29))
+            .format("%Y-%m-%d")
+            .to_string();
+        let (worker, model, kind) = route.unwrap_or_default();
+        let mut stmt=self.db.prepare(
+            "SELECT worker,model,kind,count(*),sum(verdict='accepted'),sum(verdict='edited'),sum(verdict='rejected')
+             FROM reviews JOIN jobs ON reviews.job=jobs.id JOIN runs ON runs.job=jobs.id
+             WHERE day>=? AND (?='' OR (worker=? AND model=? AND kind=?))
+             GROUP BY worker,model,kind ORDER BY count(*) DESC,worker,model,kind")?;
+        let rows=stmt.query_map(params![from,worker,worker,model,kind], |r|Ok(json!({
+            "worker":r.get::<_,String>(0)?,"model":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,
+            "reviewed":r.get::<_,u32>(3)?,"accepted":r.get::<_,u32>(4)?,
+            "edited":r.get::<_,u32>(5)?,"rejected":r.get::<_,u32>(6)?
+        })))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
     fn info(&self, id: &str) -> Value {
         let mut v = self.probes.get(id).cloned().unwrap_or_else(|| json!({}));
@@ -330,10 +371,11 @@ impl Hub {
                     && p[id]["calls"].as_u64().unwrap_or(100) < self.config.caps[id] as u64
             )
         }
-        let mut stmt=self.db.prepare("SELECT id,time,origin,worker,kind,size,state,elapsed,tokens,model,label,effort FROM jobs LEFT JOIN runs ON jobs.id=runs.job ORDER BY id DESC LIMIT 300")?;
+        let mut stmt=self.db.prepare("SELECT id,time,origin,worker,kind,size,state,elapsed,tokens,model,label,effort,verdict,reviewer FROM jobs LEFT JOIN runs ON jobs.id=runs.job LEFT JOIN reviews ON jobs.id=reviews.job ORDER BY id DESC LIMIT 300")?;
         let jobs=stmt.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"at":r.get::<_,i64>(1)?,"origin":r.get::<_,String>(2)?,
         "worker":r.get::<_,String>(3)?,"kind":r.get::<_,String>(4)?,"size":r.get::<_,i64>(5)?,"state":r.get::<_,String>(6)?,
-        "elapsed":r.get::<_,i64>(7)?,"tokens":r.get::<_,Option<i64>>(8)?,"model":r.get::<_,Option<String>>(9)?,"label":r.get::<_,Option<String>>(10)?,"effort":r.get::<_,Option<String>>(11)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        "elapsed":r.get::<_,i64>(7)?,"tokens":r.get::<_,Option<i64>>(8)?,"model":r.get::<_,Option<String>>(9)?,"label":r.get::<_,Option<String>>(10)?,"effort":r.get::<_,Option<String>>(11)?,
+        "verdict":r.get::<_,Option<String>>(12)?,"reviewer":r.get::<_,Option<String>>(13)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(
             json!({"providers":p,"auto":self.auto(false),"engineeringAuto":self.auto(true),"engineeringReady":providers::engineering_ready(),"config":self.config,"busy":self.busy,"syncing":self.syncing,
             "updated":self.updated,"today":self.count()?,"jobs":jobs}),
@@ -587,6 +629,10 @@ fn api(hub: Shared, path: &str, body: &str) -> Result<Value> {
             h.state()
         }
         "/api/dispatch" => dispatch(hub, serde_json::from_str(body)?, "Web", None),
+        "/api/review" => hub
+            .lock()
+            .unwrap()
+            .review(&serde_json::from_str(body)?, None),
         "/api/result" | "/api/erase" => {
             let id = serde_json::from_str::<Value>(body)?["id"]
                 .as_i64()

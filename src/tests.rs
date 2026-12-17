@@ -201,6 +201,45 @@ fn agent_recovery_and_separation() {
         "example"
     );
     assert!(ask("beta", "result", json!({"id":17})).is_err());
+    assert!(ask("beta", "review", json!({"id":17,"verdict":"accepted"})).is_err());
+    assert!(ask("alpha", "review", json!({"id":17,"verdict":"done"})).is_err());
+    let preview = || ask("alpha", "preview", json!({"worker":"grok","kind":"proof"})).unwrap();
+    assert!(preview()["reviews30d"].is_null());
+    for value in ["accepted", "edited", "edited"] {
+        ask("alpha", "review", json!({"id":17,"verdict":value})).unwrap();
+    }
+    let counts = preview()["reviews30d"].clone();
+    assert_eq!(counts["reviewed"], 1);
+    assert_eq!(counts["edited"], 1);
+    assert_eq!(counts["accepted"], 0);
+    assert!(ask(
+        "alpha",
+        "preview",
+        json!({"worker":"grok","kind":"summary"})
+    )
+    .unwrap()["reviews30d"]
+        .is_null());
+    assert!(hub
+        .lock()
+        .unwrap()
+        .reviews(Some(("grok", "other", "proof")))
+        .unwrap()
+        .is_empty());
+    api(
+        hub.clone(),
+        "/api/review",
+        r#"{"id":17,"verdict":"rejected"}"#,
+    )
+    .unwrap();
+    assert!(ask("alpha", "review", json!({"id":17,"verdict":"accepted"})).is_err());
+    assert_eq!(preview()["reviews30d"]["rejected"], 1);
+    api(
+        hub.clone(),
+        "/api/review",
+        r#"{"id":17,"verdict":"unrated"}"#,
+    )
+    .unwrap();
+    assert!(preview()["reviews30d"].is_null());
     assert_eq!(ask("beta", "jobs", json!({})).unwrap()["jobs"], json!([]));
     assert_eq!(
         ask("alpha", "jobs", json!({})).unwrap()["jobs"][0]["id"],
@@ -215,6 +254,26 @@ fn agent_recovery_and_separation() {
     assert_eq!(repeated["reused"], true);
     assert_eq!(repeated["id"], 17);
     assert_eq!(hub.lock().unwrap().count().unwrap(), 1);
+}
+#[test]
+fn no_review_for_missing_results_or_old_samples() {
+    let h = sample();
+    h.db.execute("INSERT INTO jobs(id,day,kind,worker,state,result) VALUES(1,'2000-01-01','proof','grok','running','test')",[]).unwrap();
+    h.db.execute(
+        "INSERT INTO runs(job,model,label) VALUES(1,'grok-4.7','test')",
+        [],
+    )
+    .unwrap();
+    let rating = json!({"id":1,"verdict":"accepted"});
+    assert!(h.review(&rating, None).is_err());
+    h.db.execute("UPDATE jobs SET state='failed'", []).unwrap();
+    assert!(h.review(&rating, None).is_err());
+    h.db.execute("UPDATE jobs SET state='done',result=''", [])
+        .unwrap();
+    assert!(h.review(&rating, None).is_err());
+    h.db.execute("UPDATE jobs SET result='ok'", []).unwrap();
+    h.review(&rating, None).unwrap();
+    assert!(h.reviews(None).unwrap().is_empty());
 }
 #[test]
 fn codebuddy_cli_catalog_and_snapshot() {

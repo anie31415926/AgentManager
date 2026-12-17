@@ -62,8 +62,15 @@ const kinds = {
   fixtures: "生成测试数据",
 };
 const engineering = (kind) => ["tests", "annotate", "fixtures"].includes(kind);
+const verdicts = {
+  unrated: "未评价",
+  accepted: "直接采用",
+  edited: "修改后用",
+  rejected: "未采用",
+};
 const taskState = (j) =>
-  engineering(j.kind) && j.state === "done" ? "待审查" : states[j.state];
+  verdicts[j.verdict] ||
+  (engineering(j.kind) && j.state === "done" ? "待审查" : states[j.state]);
 const strength = {
   low: "低",
   medium: "中",
@@ -563,7 +570,16 @@ function HistoryView({ d, all = false, go, view }) {
                   </span>
                 </td>
                 <td>
-                  <span className={"state " + j.state}>
+                  <span
+                    className={
+                      "state " +
+                      (j.verdict === "rejected"
+                        ? "failed"
+                        : j.verdict === "edited"
+                          ? "blue"
+                          : j.state)
+                    }
+                  >
                     <i />
                     {taskState(j)}
                   </span>
@@ -1233,7 +1249,20 @@ function Composer({ d, close, submitted, report, initial }) {
     </Modal>
   );
 }
-function Result({ id, d, close, report }) {
+function Result({ id, d, close, report, load }) {
+  const [reviewing, mark] = useState(false);
+  async function review(verdict) {
+    mark(true);
+    try {
+      await api("review", { id, verdict });
+      await load();
+      report(verdict === "unrated" ? "已撤销评价" : "已记录采用情况");
+    } catch (e) {
+      report(e.message);
+    } finally {
+      mark(false);
+    }
+  }
   const j = d.jobs.find((j) => j.id === id),
     [r, set] = useState(null),
     [erase, ask] = useState(false);
@@ -1252,11 +1281,13 @@ function Result({ id, d, close, report }) {
     >
       <div className="formbody">
         {j && (
-          <div className="split">
+          <div className="split resultMeta">
             <span>
-              #{j.id} · {fmt(j.at)} · {j.size} 字
-              {j.tokens ? " · " + j.tokens + " Tokens" : ""}
-              {r?.credits != null ? " · " + r.credits + " 积分" : ""}
+              <span>
+                #{j.id} · {fmt(j.at)} · {j.size} 字
+              </span>
+              {j.tokens != null && <span>{j.tokens} Tokens</span>}
+              {r?.credits != null && <span>{r.credits} 积分</span>}
             </span>
             <b>{taskState(j)}</b>
           </div>
@@ -1299,6 +1330,32 @@ function Result({ id, d, close, report }) {
         ) : (
           <pre>{r.text || "该结果已清除"}</pre>
         )}
+        {j && r?.state === "done" && !!r.text && (
+          <div className="details">
+            <div className="split">
+              <b>采用情况</b>
+              <span className="jobOrigin" title={j.reviewer || ""}>
+                {j.reviewer === "Web" ? "工作台" : j.reviewer}
+              </span>
+            </div>
+            <div className="modes" role="group" aria-label="采用情况">
+              {Object.entries(verdicts).map(([key, label]) => {
+                const picked = (j.verdict || "unrated") === key;
+                return (
+                  <button
+                    key={key}
+                    aria-pressed={picked}
+                    className={picked ? "picked" : ""}
+                    disabled={reviewing || picked}
+                    onClick={() => review(key)}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
       <footer>
         {!!r?.text && (
@@ -1336,11 +1393,12 @@ function Result({ id, d, close, report }) {
 }
 function Analytics({ d }) {
   const [data, set] = useState(null);
+  const reviewKey = JSON.stringify(d.jobs.map((j) => j.verdict));
   useEffect(() => {
     api("analytics")
       .then(set)
       .catch(() => set({ error: true }));
-  }, [d.updated, d.busy]);
+  }, [d.updated, d.busy, reviewKey]);
   if (!data || data.error)
     return <div className="empty">{data ? "无法读取用量" : "正在汇总"}</div>;
   const p = d.providers.grok;
@@ -1460,6 +1518,51 @@ function Analytics({ d }) {
           </table>
         </div>
         {!data.days.length && <div className="empty">暂无派单记录</div>}
+      </section>
+      <section className="panel">
+        <div className="sectionTitle">
+          <h2>近 30 天采用情况</h2>
+          <em>仅已评价任务</em>
+        </div>
+        {data.reviews?.length ? (
+          <div className="tablewrap">
+            <table>
+              <thead>
+                <tr>
+                  {[
+                    "模型",
+                    "任务类型",
+                    "已评价",
+                    "直接采用",
+                    "修改后用",
+                    "未采用",
+                  ].map((t) => (
+                    <th key={t}>{t}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {data.reviews.map((row) => (
+                  <tr key={JSON.stringify([row.worker, row.model, row.kind])}>
+                    <td>
+                      <span className="brand">
+                        <Logo id={row.worker} size={18} />
+                        {row.model}
+                      </span>
+                    </td>
+                    <td>{kinds[row.kind]}</td>
+                    <td>{row.reviewed}</td>
+                    <td>{row.accepted}</td>
+                    <td>{row.edited}</td>
+                    <td>{row.rejected}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="empty">暂无评价</div>
+        )}
       </section>
     </>
   );
@@ -1630,6 +1733,16 @@ function Connect({ d, report, go }) {
                 {names[preview.worker]} · 未发送
               </b>
               <code>{preview.model}</code>
+              <small>
+                {preview.reviews30d
+                  ? "近 30 天同类任务 · 直接采用 " +
+                    preview.reviews30d.accepted +
+                    " · 修改后用 " +
+                    preview.reviews30d.edited +
+                    " · 未采用 " +
+                    preview.reviews30d.rejected
+                  : "近 30 天同类任务暂无评价"}
+              </small>
             </div>
           ))}
       </section>
@@ -1814,7 +1927,13 @@ function App() {
         />
       )}
       {modal?.job && (
-        <Result id={modal.job} d={d} close={close} report={report} />
+        <Result
+          id={modal.job}
+          d={d}
+          close={close}
+          report={report}
+          load={load}
+        />
       )}
       {msg && <Toast msg={msg} />}
     </>

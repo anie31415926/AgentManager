@@ -1427,6 +1427,19 @@ pre {
     gap: 4px;
   }
 }
+.resultMeta {
+  align-items: flex-start;
+  gap: 10px;
+}
+.resultMeta b, .resultMeta span span {
+  white-space: nowrap;
+}
+.resultMeta > span {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 13px;
+}
 .jobOrigin {
   display: inline-block;
   max-width: 115px;
