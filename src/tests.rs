@@ -1,0 +1,230 @@
+use super::*;
+fn sample() -> Hub {
+    let mut h = Hub::open(Connection::open_in_memory().unwrap()).unwrap();
+    for id in IDS {
+        h.probes[id] = json!({"online":true,"left":72,"reset":now()+3600,"cost":0,"checked":now(),"models":[{"id":providers::default_model(id)}]});
+    }
+    h
+}
+#[test]
+fn history_and_stale_readings() {
+    let mut h = sample();
+    h.observe(
+        "grok",
+        json!({"online":true,"left":85.2,"reset":now()+3600,"cost":0,"checked":now()}),
+    );
+    assert_eq!(h.analytics().unwrap()["samples"][0]["left"], 85.2);
+    h.observe("grok", json!({"online":false,"checked":now()}));
+    assert_eq!(h.info("grok")["left"], 85.2);
+    assert!(!h.eligible("grok", true));
+}
+#[test]
+fn manual_and_consent() {
+    let mut h = sample();
+    h.probes["doubao"]["left"] = Value::Null;
+    h.config.manual.insert(
+        "doubao".into(),
+        Estimate {
+            left: 88.,
+            reset: now() + 600,
+            auto_once: false,
+        },
+    );
+    assert!(h.choose(&job("doubao"), true).is_err());
+    h.config.manual.get_mut("doubao").unwrap().auto_once = true;
+    assert!(h.choose(&job("doubao"), true).is_ok());
+    let mut j = job("auto");
+    j.expected = Some("grok".into());
+    assert!(h.choose(&j, false).is_err());
+}
+fn job(worker: &str) -> Job {
+    Job {
+        model: None,
+        effort: String::new(),
+        expected: None,
+        kind: "summary".into(),
+        source: "Hello".into(),
+        worker: worker.into(),
+        confirm: false,
+    }
+}
+#[test]
+fn scope() {
+    let mut h = sample();
+    assert!(h.choose(&job("codex"), false).is_err());
+    for kind in ["plan", "design", "shell", "review"] {
+        let mut j = job("auto");
+        j.kind = kind.into();
+        assert!(h.choose(&j, false).is_err())
+    }
+    h.config.mcp = false;
+    assert!(h.choose(&job("auto"), true).is_err());
+    h.busy = true;
+    assert!(h.choose(&job("auto"), false).is_err());
+}
+#[test]
+fn limits() {
+    let mut h = sample();
+    for val in [
+        json!({"left":15}),
+        json!({"cost":3}),
+        json!({"checked":0}),
+        json!({"reset":0}),
+        json!({"left":null}),
+    ] {
+        let mut x = sample();
+        x.probes["grok"]
+            .as_object_mut()
+            .unwrap()
+            .extend(val.as_object().unwrap().clone());
+        assert!(!x.eligible("grok", true));
+    }
+    h.config.daily = 1;
+    h.db.execute("INSERT INTO jobs(day,state) VALUES(?,'failed')", [today()])
+        .unwrap();
+    assert!(h.choose(&job("auto"), false).is_err());
+}
+#[test]
+fn routing() {
+    let mut h = sample();
+    h.config.mode = "expiry".into();
+    h.probes["doubao"]["reset"] = json!(now() + 1400);
+    assert_eq!(h.auto(false), Some("doubao"));
+    h.config.credits = false;
+    h.probes["doubao"]["left"] = Value::Null;
+    let mut j = job("doubao");
+    assert!(h.choose(&j, false).is_err());
+    j.confirm = true;
+    assert!(h.choose(&j, false).is_ok());
+    assert!(h.choose(&j, true).is_err());
+    h.config.enabled.insert("doubao".into(), false);
+    assert!(h.choose(&j, false).is_err());
+    h.config.mode = "manual".into();
+    assert!(h.choose(&job("auto"), false).is_err());
+}
+#[test]
+fn model_selection_and_gift_limits() {
+    let mut h = sample();
+    let mut j = job("doubao");
+    h.probes["doubao"]["left"] = Value::Null;
+    assert!(h.choose(&j, true).is_ok());
+    j.model = Some("not-listed".into());
+    assert!(h.choose(&j, true).is_err());
+    h.probes["doubao"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"other","efforts":["low"]}));
+    j.model = Some("other".into());
+    assert!(h.choose(&j, true).is_err());
+    j.confirm = true;
+    assert!(h.choose(&j, false).is_ok());
+    j.effort = "high".into();
+    assert!(h.choose(&j, false).is_err());
+    j.effort = "low".into();
+    assert!(h.choose(&j, false).is_ok());
+    h.config.enabled.insert("grok".into(), false);
+    h.config.enabled.insert("workbuddy".into(), false);
+    assert_eq!(h.auto(false), Some("doubao"));
+    assert_eq!(h.auto(true), None);
+}
+#[test]
+fn config_version_and_access() {
+    let hub = Arc::new(Mutex::new(sample()));
+    let mut c = hub.lock().unwrap().config.clone();
+    c.enabled.insert("grok".into(), false);
+    let update = serde_json::to_string(&c).unwrap();
+    assert!(api(hub.clone(), "/api/config", &update).is_ok());
+    assert!(api(hub.clone(), "/api/config", &update).is_err());
+    let h = hub.lock().unwrap();
+    assert!(h.choose(&job("grok"), false).is_err());
+    assert!(h.choose(&job("grok"), true).is_err());
+}
+#[test]
+fn daily_credits_dont_reroute_engineering() {
+    let mut h = sample();
+    h.config.mode = "daily".into();
+    for id in ["doubao", "workbuddy"] {
+        h.probes[id]["left"] = Value::Null;
+    }
+    h.db.execute(
+        "INSERT INTO jobs(day,worker,state) VALUES(?,'workbuddy','done')",
+        [today()],
+    )
+    .unwrap();
+    assert_eq!(h.auto(false), Some("doubao"));
+    assert_eq!(h.auto(true), Some("grok"));
+    h.config.credits = false;
+    assert_eq!(h.auto(false), Some("grok"));
+    h.config.credits = true;
+    h.probes["doubao"]["models"] = json!([]);
+    assert_eq!(h.auto(false), Some("workbuddy"));
+    h.probes["workbuddy"]["online"] = json!(false);
+    assert_eq!(h.auto(false), Some("grok"));
+}
+#[test]
+fn agent_preview_is_local_and_enforces_rules() {
+    let hub = Arc::new(Mutex::new(sample()));
+    let ask = |op: &str, args: Value| {
+        agent::route(hub.clone(), json!({"op":op,"client":"codex","args":args}))
+    };
+    let v = ask("preview", json!({"kind":"proof","worker":"doubao"})).unwrap();
+    assert_eq!(v["sent"], false);
+    assert_eq!(v["model"], providers::default_model("doubao"));
+    assert!(ask("preview", json!({"kind":"design"})).is_err());
+    assert!(ask("preview", json!({"kind":"summary","confirm":true})).is_err());
+    assert!(ask("dispatch", json!({"kind":"summary","source":"missing key"})).is_err());
+    assert!(ask("config", json!({})).is_err());
+    assert_eq!(hub.lock().unwrap().count().unwrap(), 0);
+    hub.lock().unwrap().config.mcp = false;
+    assert!(ask("preview", json!({"kind":"proof"})).is_err());
+}
+#[test]
+fn agent_recovery_and_separation() {
+    let h = sample();
+    h.db.execute("INSERT INTO jobs(id,day,time,kind,state,origin,worker,result) VALUES(17,?,1,'proof','done','Agent:alpha','grok','example')",[today()]).unwrap();
+    h.db.execute(
+        "INSERT INTO runs(job,model,label) VALUES(17,'grok-4.7','Grok')",
+        [],
+    )
+    .unwrap();
+    h.db.execute(
+        "INSERT INTO requests VALUES('Agent:alpha','sample-key',17)",
+        [],
+    )
+    .unwrap();
+    let hub = Arc::new(Mutex::new(h));
+    let ask = |c: &str, op: &str, args: Value| {
+        agent::route(hub.clone(), json!({"op":op,"client":c,"args":args}))
+    };
+    assert_eq!(
+        ask("alpha", "result", json!({"id":17})).unwrap()["text"],
+        "example"
+    );
+    assert!(ask("beta", "result", json!({"id":17})).is_err());
+    assert_eq!(ask("beta", "jobs", json!({})).unwrap()["jobs"], json!([]));
+    assert_eq!(
+        ask("alpha", "jobs", json!({})).unwrap()["jobs"][0]["id"],
+        17
+    );
+    let repeated = ask(
+        "alpha",
+        "dispatch",
+        json!({"kind":"proof","source":"test","request_id":"sample-key"}),
+    )
+    .unwrap();
+    assert_eq!(repeated["reused"], true);
+    assert_eq!(repeated["id"], 17);
+    assert_eq!(hub.lock().unwrap().count().unwrap(), 1);
+}
+#[test]
+fn embedded_collection() {
+    if !providers::engineering_ready() {
+        return;
+    }
+    let mut sample = job("doubao");
+    sample.kind = "fixtures".to_string();
+    let v = providers::collect(0, "doubao", "offline", &sample, "[1,2]").unwrap();
+    assert_eq!(v["review"], "pending");
+    assert_eq!(v["tested"], false);
+    assert!(v["sha256"].as_str().unwrap().len() == 64);
+}

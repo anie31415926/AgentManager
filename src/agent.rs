@@ -1,0 +1,269 @@
+use super::*;
+use rusqlite::OptionalExtension;
+use std::{
+    io::{self, Read},
+    net::{SocketAddr, TcpStream},
+    os::windows::process::CommandExt,
+    process::{Command, Stdio},
+};
+
+pub fn identity() -> Value {
+    json!({"application":"AI-Hub","version":VERSION,"exe":env::current_exe().ok()})
+}
+pub fn connection() -> Value {
+    let mut v = identity();
+    v["system"] = providers::diagnostics();
+    v["address"] = json!(ADDR);
+    v
+}
+pub fn initialize(h: &mut Hub) -> Result<()> {
+    if h.db
+        .query_row("SELECT COUNT(*) FROM settings WHERE id=1", [], |r| {
+            r.get::<_, i64>(0)
+        })?
+        == 0
+    {
+        let path = env::current_exe()?.with_file_name("policy.json");
+        if path.is_file() {
+            let mut cfg: Config = serde_json::from_slice(&fs::read(path)?)?;
+            cfg.manual.clear();
+            cfg.version = 0;
+            if !cfg.valid() {
+                return Err("迁移策略格式不正确".into());
+            }
+            h.config = cfg;
+        }
+        h.db.execute(
+            "INSERT INTO settings(id,data) VALUES(1,?)",
+            [serde_json::to_string(&h.config)?],
+        )?;
+    }
+    Ok(())
+}
+fn valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}
+pub fn prior(h: &Hub, client: &str, key: &str) -> Result<Option<Value>> {
+    Ok(h.db.query_row("SELECT j.id,j.worker,r.model,j.state FROM requests q JOIN jobs j ON j.id=q.job JOIN runs r ON r.job=q.job WHERE q.client=? AND q.request_id=?",params![client,key],
+        |r|Ok(json!({"id":r.get::<_,i64>(0)?,"worker":r.get::<_,String>(1)?,"model":r.get::<_,String>(2)?,"state":r.get::<_,String>(3)?,"request_id":key,"reused":true}))).optional()?)
+}
+pub fn route(hub: Shared, req: Value) -> Result<Value> {
+    let client = req["client"]
+        .as_str()
+        .filter(|x| valid_name(x))
+        .ok_or("无效的客户端名称")?;
+    let origin = format!("Agent:{client}");
+    let mut args = req["args"].clone();
+    match req["op"].as_str().unwrap_or_default() {
+        "status" | "doctor" => {
+            let h = hub.lock().unwrap();
+            let mut v = h.state()?;
+            v.as_object_mut().unwrap().remove("jobs");
+            for id in IDS {
+                let p = &mut v["providers"][id];
+                p["modelCount"] = json!(p["models"].as_array().map_or(0, Vec::len));
+                if let Some(o) = p.as_object_mut() {
+                    o.remove("models");
+                }
+            }
+            v["client"] = json!(client);
+            v["version"] = json!(VERSION);
+            if req["op"] == "doctor" {
+                v["installation"] = connection()
+            }
+            Ok(v)
+        }
+        "models" => {
+            let id = args["worker"]
+                .as_str()
+                .filter(|id| IDS[1..].contains(id))
+                .ok_or("请选择 grok、doubao 或 workbuddy")?;
+            let h = hub.lock().unwrap();
+            let v = h.info(id);
+            Ok(
+                json!({"worker":id,"online":v["online"],"snapshot":v["localCatalog"]==true,"default":h.config.models[id],"models":v["models"]}),
+            )
+        }
+        "jobs" => {
+            let h = hub.lock().unwrap();
+            let mut stmt=h.db.prepare("SELECT j.id,j.time,j.kind,j.worker,j.state,r.model,q.request_id FROM jobs j JOIN runs r ON r.job=j.id LEFT JOIN requests q ON q.job=j.id WHERE j.origin=? ORDER BY j.id DESC LIMIT 20")?;
+            let rows=stmt.query_map([origin],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"at":r.get::<_,i64>(1)?,"kind":r.get::<_,String>(2)?,"worker":r.get::<_,String>(3)?,"state":r.get::<_,String>(4)?,"model":r.get::<_,String>(5)?,"request_id":r.get::<_,Option<String>>(6)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(json!({"client":client,"jobs":rows}))
+        }
+        "result" => {
+            let id = args["id"].as_i64().ok_or("需要任务编号")?;
+            hub.lock()
+                .unwrap()
+                .result(id, Some(&origin))
+                .map_err(|_| "当前客户端没有该任务".into())
+        }
+        "preview" | "dispatch" => {
+            let obj = args.as_object_mut().ok_or("请传入任务对象")?;
+            let key = obj.remove("request_id");
+            let reqid = match key.as_ref() {
+                None if req["op"] == "preview" => None,
+                None => return Err("派单需要唯一 request_id".into()),
+                Some(v) => Some(
+                    v.as_str()
+                        .filter(|s| valid_name(s))
+                        .ok_or("request_id 只接受 1-64 位字母、数字、点、连字符或下划线")?,
+                ),
+            };
+            if obj.contains_key("confirm") {
+                return Err("Agent 不能代替用户确认".into());
+            }
+            obj.entry("worker").or_insert(json!("auto"));
+            let preview = req["op"] == "preview";
+            if preview {
+                obj.entry("source").or_insert(json!("preview"));
+            }
+            let job: Job = serde_json::from_value(args)?;
+            if preview {
+                let h = hub.lock().unwrap();
+                let worker = h.choose(&job, true)?;
+                let (model, label) = h.model(&worker, &job)?;
+                Ok(
+                    json!({"sent":false,"worker":worker,"model":model,"label":label,"kind":job.kind,"effort":job.effort,"review":"Codex","policyVersion":h.config.version}),
+                )
+            } else {
+                dispatch(hub, job, &origin, reqid)
+            }
+        }
+        _ => Err("未知 Agent 操作".into()),
+    }
+}
+
+fn http(path: &str, args: Value) -> Result<Value> {
+    let mut r = providers::client()
+        .post(format!("http://{ADDR}/api/{path}"))
+        .header("X-AI-Hub", "local")
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send_json(args)?;
+    let data: Value = r.body_mut().read_json()?;
+    if let Some(msg) = data["error"].as_str() {
+        return Err(msg.into());
+    }
+    Ok(data)
+}
+fn ensure() -> Result<()> {
+    let addr: SocketAddr = ADDR.parse()?;
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(180)).is_err() {
+        Command::new(env::current_exe()?)
+            .arg("serve")
+            .creation_flags(0x08000000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+    }
+    for _ in 0..40 {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+            let v = http("identity", json!({})).map_err(|_| "19427 已被占用，请先停止原服务")?;
+            let local = identity();
+            if v["application"] != local["application"]
+                || v["version"] != local["version"]
+                || !v["exe"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(local["exe"].as_str().unwrap_or("")))
+            {
+                return Err("当前服务来自其他路径或版本，请先停止原 AI Hub".into());
+            }
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    Err("本地服务未启动，请检查 policy.json 或手动运行 AI-Hub.exe serve".into())
+}
+pub fn invoke(client: &str, op: &str, args: Value) -> Result<Value> {
+    ensure()?;
+    let call = |op: &str, a: Value| http("agent", json!({"client":client,"op":op,"args":a}));
+    if matches!(op, "dispatch" | "preview" | "models") {
+        for _ in 0..24 {
+            let s = call("status", json!({}))?;
+            if s["syncing"] != true {
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    let wait = args["wait"].as_u64().unwrap_or(0).min(25);
+    let mut v = call(op, args.clone())?;
+    if op == "result" {
+        for _ in 0..wait {
+            if v["state"] != "running" {
+                break;
+            }
+            thread::sleep(Duration::from_secs(1));
+            v = call(op, args.clone())?;
+        }
+    }
+    Ok(v)
+}
+fn usage() {
+    println!("AI Hub {VERSION} (Windows x64)\nAI-Hub.exe [--client NAME] COMMAND\n  doctor | status | models WORKER | jobs | result ID [WAIT_SECONDS]\n  preview | dispatch        Read one UTF-8 JSON task on stdin\n  mcp                       Start stdio MCP\n  mcp-config                Print MCP configuration for this location\n  export-policy             Print portable policy without manual balances\n  serve                     Run the dashboard on http://{ADDR}");
+}
+fn action(client: &str, op: &str, rest: &[String]) -> Result<Value> {
+    if !valid_name(client) {
+        return Err("无效客户端名称".into());
+    }
+    let args = match op {
+        "mcp-config" => {
+            return Ok(
+                json!({"mcpServers":{"ai-hub":{"command":env::current_exe()?,"args":["--client",client,"mcp"]}}}),
+            )
+        }
+        "export-policy" => {
+            let mut policy: Config =
+                serde_json::from_value(invoke(client, "status", json!({}))?["config"].clone())?;
+            policy.version = 0;
+            policy.manual.clear();
+            return Ok(json!(policy));
+        }
+        "doctor" | "status" | "jobs" => json!({}),
+        "models" => json!({"worker":rest.first()}),
+        "result" => {
+            json!({"id":rest.first().ok_or("需要任务编号")?.parse::<i64>()?,"wait":rest.get(1).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(0)})
+        }
+        "preview" | "dispatch" => {
+            let mut text = String::new();
+            io::stdin().take(50001).read_to_string(&mut text)?;
+            if text.len() > 49000 {
+                return Err("请求过长".into());
+            }
+            serde_json::from_str(text.trim_start_matches('\u{feff}'))?
+        }
+        _ => return Err("未知命令，使用 --help 查看".into()),
+    };
+    invoke(client, op, args)
+}
+pub fn cli() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let (client, cmd) = if args.first().is_some_and(|s| s == "--client") {
+        (args.get(1).ok_or("需要客户端名称")?.as_str(), &args[2..])
+    } else {
+        ("codex", &args[..])
+    };
+    let op = cmd.first().map(String::as_str).unwrap_or("help");
+    match op {
+        "mcp" if valid_name(client) => mcp::serve(client),
+        "--help" | "help" | "-h" => {
+            usage();
+            Ok(())
+        }
+        _ => match action(client, op, &cmd[1..]) {
+            Ok(v) => {
+                println!("{v}");
+                Ok(())
+            }
+            Err(e) => {
+                println!("{}", json!({"error":e.to_string()}));
+                std::process::exit(1)
+            }
+        },
+    }
+}

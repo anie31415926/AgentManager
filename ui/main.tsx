@@ -1,0 +1,1808 @@
+import React, { useEffect, useState, useRef } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  LayoutDashboard,
+  Workflow,
+  SlidersHorizontal,
+  History,
+  Boxes,
+  Plus,
+  RefreshCw,
+  X,
+  ArrowRight,
+  ChevronRight,
+  Clock3,
+  Check,
+  CheckCircle2,
+  Copy,
+  Trash2,
+  ShieldCheck,
+  Menu,
+  Server,
+  LockKeyhole,
+  Database,
+  CircleAlert,
+  Send,
+  LoaderCircle,
+  Activity,
+  FileText,
+  Plug,
+  Inbox,
+  ArrowLeft,
+  Search,
+  Star,
+  Code2,
+  Settings2,
+} from "lucide-react";
+import "./ui.css";
+
+const names = {
+  codex: "Codex",
+  grok: "Grok",
+  doubao: "豆包",
+  workbuddy: "WorkBuddy",
+};
+const ids = Object.keys(names),
+  workers = ids.slice(1);
+const nav = [
+  ["资源总览", LayoutDashboard],
+  ["任务记录", History],
+  ["调度策略", Workflow],
+  ["模型管理", Boxes],
+  ["用量分析", Activity],
+  ["Agent 接入", Plug],
+];
+const kinds = {
+  summary: "文本摘要",
+  extract: "待办提取",
+  proof: "文字校对",
+  translate: "翻译为中文",
+  tests: "编写单元测试",
+  annotate: "补充代码注释",
+  fixtures: "生成测试数据",
+};
+const engineering = (kind) => ["tests", "annotate", "fixtures"].includes(kind);
+const taskState = (j) =>
+  engineering(j.kind) && j.state === "done" ? "待审查" : states[j.state];
+const strength = {
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "超高",
+  max: "最高",
+};
+const models = (d, id) => d.providers[id]?.models || [];
+const modelLabel = (d, id, m = d.config.models[id]) =>
+  models(d, id).find((item) => item.id === m)?.name || m || "未指定";
+const states = { running: "执行中", done: "已完成", failed: "失败" };
+const modes = {
+  daily: "积分优先",
+  expiry: "临期优先",
+  balance: "余额优先",
+  manual: "手动指定",
+};
+const descriptions = {
+  codex: "Codex Desktop · 本地统计",
+  grok: "Grok CLI · Premium",
+  doubao: "Doubao CLI · 官方客户端",
+  workbuddy: "WorkBuddy · 本地服务",
+};
+const formatter = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+const fmt = (s) => (s ? formatter.format(new Date(s * 1000)) : "暂无记录");
+const time = (s) =>
+  s ? new Date(s * 1000).toTimeString().slice(0, 8) : "尚未同步";
+const countdown = (s) => {
+  const m = Math.ceil((s - Date.now() / 1000) / 60);
+  return m <= 0
+    ? "待更新"
+    : (m >= 1440 ? Math.floor(m / 1440) + " 天 " : "") +
+        (m >= 60 ? Math.floor((m % 1440) / 60) + " 小时" : m + " 分钟") +
+        "后重置";
+};
+const digit = (n) =>
+  n >= 1e6
+    ? (n / 1e6).toFixed(2) + "M"
+    : n >= 1e3
+      ? (n / 1e3).toFixed(1) + "K"
+      : n;
+const localDate = (s) =>
+  new Date(s * 1000 - new Date().getTimezoneOffset() * 60000)
+    .toISOString()
+    .slice(0, 16);
+const api = async (path, body = {}) => {
+  const r = await fetch("/api/" + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-AI-Hub": "local" },
+    body: JSON.stringify(body),
+  });
+  const v = await r.json();
+  if (!r.ok) throw Error(v.error || "服务请求失败");
+  return v;
+};
+const Logo = ({ id, size = 24 }) => (
+  <img alt="" src={"/" + id + ".svg"} width={size} height={size} />
+);
+function Status({ id, p }) {
+  const isOn = p.online,
+    label = !p.checked
+      ? "检测中"
+      : !isOn
+        ? id === "workbuddy"
+          ? "离线"
+          : "未连接"
+        : id === "codex"
+          ? "主控"
+          : id === "workbuddy"
+            ? "可连接"
+            : "在线";
+  return (
+    <span
+      className={"status " + (isOn ? (id === "codex" ? "blue" : "green") : "")}
+    >
+      <i />
+      {label}
+    </span>
+  );
+}
+function Button({ icon: Icon, label, onClick, disabled = false, cls = "" }) {
+  return (
+    <button
+      className={"icon " + cls}
+      title={label}
+      aria-label={label}
+      onClick={onClick}
+      disabled={disabled}
+    >
+      <Icon size={17} />
+    </button>
+  );
+}
+function Switch({ label, value, onChange, disabled = false }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={value}
+      aria-label={label}
+      disabled={disabled}
+      className={"switch " + (value ? "on" : "")}
+      onClick={() => onChange(!value)}
+    >
+      <i />
+    </button>
+  );
+}
+function Modal({ title, children, close }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const d = ref.current;
+    d.showModal();
+    return () => d.close();
+  }, []);
+  return (
+    <dialog
+      ref={ref}
+      onCancel={close}
+      onClick={(e) => {
+        if (e.target === ref.current) close();
+      }}
+    >
+      <div>
+        <header>
+          <h2>{title}</h2>
+          <Button icon={X} label="关闭" onClick={close} />
+        </header>
+        {children}
+      </div>
+    </dialog>
+  );
+}
+function Stat({ id, d, open }) {
+  const p = d.providers[id],
+    codex = id === "codex",
+    quota = p.left != null,
+    cap = d.config.caps[id];
+  const pct = quota
+    ? p.left
+    : codex
+      ? (100 * (p.cached || 0)) / (p.tokens || 1)
+      : (p.calls / cap) * 100;
+  const label = quota
+    ? p.stale
+      ? "上次剩余额度"
+      : p.manual
+        ? "手填剩余额度"
+        : p.period === "weekly"
+          ? "本周剩余额度"
+          : "剩余额度"
+    : codex
+      ? "最近会话 Tokens"
+      : "今日派单 / 上限";
+  const note = p.stale
+    ? fmt(p.stale) + " 快照"
+    : quota
+      ? countdown(p.reset)
+      : codex
+        ? p.tokens
+          ? "含缓存 " + digit(p.cached || 0) + " Tokens"
+          : "暂无会话用量"
+        : !p.online
+          ? id === "workbuddy"
+            ? "本地服务未连接"
+            : "等待额度核验"
+          : "订阅额度未提供";
+  return (
+    <button
+      className={"stat " + id}
+      onClick={open}
+      title={"查看 " + names[id] + " 详情"}
+    >
+      <div className="split">
+        <span className="brand">
+          <Logo id={id} size={28} />
+          {names[id]}
+        </span>
+        <Status id={id} p={p} />
+      </div>
+      <div className="defaultLine">
+        {codex ? "方案 · 视觉 · 验收" : modelLabel(d, id)}
+      </div>
+      <div className="metricLabel">{label}</div>
+      <div className="metric">
+        {quota ? (
+          <>
+            {p.left.toFixed(1)}
+            <span>%</span>
+          </>
+        ) : codex ? (
+          digit(p.tokens || 0) || "--"
+        ) : (
+          <>
+            {p.calls}
+            <small> / {cap} 次</small>
+          </>
+        )}
+      </div>
+      <div
+        className="meter"
+        title={codex && !quota ? "缓存占比 " + pct.toFixed(1) + "%" : label}
+      >
+        <div style={{ width: Math.min(pct, 100) + "%" }} />
+      </div>
+      <div className="note">
+        {codex && !quota ? (
+          <Database />
+        ) : quota ? (
+          <Clock3 />
+        ) : p.online ? (
+          <CircleAlert />
+        ) : (
+          <Plug />
+        )}
+        {note}
+      </div>
+    </button>
+  );
+}
+function Circuit({ d, edit, go }) {
+  return (
+    <section className="panel circuit">
+      <div className="sectionTitle">
+        <h2>调度关系</h2>
+        <button className="link" onClick={go}>
+          权限管理 <ChevronRight />
+        </button>
+      </div>
+      <div className="gridbg">
+        <div className="net">
+          <svg
+            viewBox="0 0 1000 210"
+            preserveAspectRatio="none"
+            className="wires"
+          >
+            <path d="M140 105 H465" className="wire hot" />
+            {workers.map((id, i) => (
+              <path
+                key={id}
+                className={
+                  "wire " +
+                  (d.auto === id
+                    ? "hot"
+                    : d.providers[id].ready
+                      ? "available"
+                      : "")
+                }
+                d={
+                  i === 1
+                    ? "M465 105H875"
+                    : "M465 105 H575 Q615 105 615 " +
+                      (i === 0 ? 83 : 127) +
+                      " V" +
+                      (i === 0 ? 55 : 155) +
+                      " Q615 " +
+                      (i === 0 ? 29 : 181) +
+                      " 655 " +
+                      (i === 0 ? 29 : 181) +
+                      " H875"
+                }
+              />
+            ))}
+          </svg>
+          <button className="node lead" onClick={() => edit("codex")}>
+            <Logo id="codex" size={30} />
+            <div>
+              Codex<small>方案与视觉</small>
+            </div>
+          </button>
+          <button className="core" onClick={go} title="编辑调度策略">
+            <Logo id="hub" size={42} />
+            <b>AI Hub</b>
+          </button>
+          <div className="ends">
+            {workers.map((id) => (
+              <button
+                key={id}
+                className={"node end " + (d.auto === id ? "active" : "")}
+                onClick={() => edit(id)}
+              >
+                <Logo id={id} size={21} />
+                {names[id]}
+                <small>
+                  {d.auto === id
+                    ? "优先"
+                    : !d.config.enabled[id]
+                      ? "关闭"
+                      : !d.providers[id].online
+                        ? "离线"
+                        : d.providers[id].ready
+                          ? "可用"
+                          : "受限"}
+                </small>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+      <div className="netfoot">
+        <span>
+          <ShieldCheck />
+          单向派单
+        </span>
+        <span>
+          <LockKeyhole />
+          禁止转派
+        </span>
+        <span>
+          <CheckCircle2 />
+          Codex 验收
+        </span>
+      </div>
+    </section>
+  );
+}
+function Quick({ d, save, go }) {
+  const c = d.config;
+  return (
+    <section className="panel quick">
+      <div className="sectionTitle">
+        <h2>调度策略</h2>
+        <Button icon={SlidersHorizontal} label="详细策略" onClick={go} />
+      </div>
+      <div className="quickbody">
+        <div className="modes">
+          {Object.entries(modes).map(([key, name]) => (
+            <button
+              key={key}
+              disabled={d.busy}
+              className={key === c.mode ? "picked" : ""}
+              onClick={() => save({ ...c, mode: key })}
+            >
+              {name}
+            </button>
+          ))}
+        </div>
+        <div className="split">
+          <span>当前优先</span>
+          <b className="brand">
+            {d.auto ? (
+              <>
+                <Logo id={d.auto} size={19} />
+                {names[d.auto]}
+              </>
+            ) : c.mode === "manual" ? (
+              "手动指定"
+            ) : (
+              "暂无"
+            )}
+          </b>
+        </div>
+        <div className="split">
+          <span>额度保护线</span>
+          <b>{c.reserve}%</b>
+        </div>
+        <div>
+          <div className="split">
+            <span>今日派单</span>
+            <b>
+              {d.today} <em>/ {c.daily} 次</em>
+            </b>
+          </div>
+          <div className="meter solid">
+            <div
+              style={{ width: Math.min(100, (d.today / c.daily) * 100) + "%" }}
+            />
+          </div>
+        </div>
+        <div className="split">
+          <span>Agent 派单权限</span>
+          <Switch
+            label="Agent 派单权限"
+            disabled={d.busy}
+            value={c.mcp}
+            onChange={(mcp) => save({ ...c, mcp })}
+          />
+        </div>
+      </div>
+    </section>
+  );
+}
+function HistoryView({ d, all = false, go, view }) {
+  const [filter, setFilter] = useState(""),
+    [status, setStatus] = useState(""),
+    [page, setPage] = useState(0);
+  let jobs = d.jobs.filter(
+    (j) => (!filter || j.worker === filter) && (!status || status === j.state),
+  );
+  let visible = all ? jobs.slice(page * 12, page * 12 + 12) : jobs.slice(0, 5);
+  return (
+    <section className="panel history">
+      <div className="sectionTitle">
+        <h2>{all ? "派单明细" : "最近任务"}</h2>
+        {all ? (
+          <div className="filters">
+            <select
+              aria-label="执行端"
+              value={filter}
+              onChange={(e) => {
+                setFilter(e.target.value);
+                setPage(0);
+              }}
+            >
+              <option value="">所有执行端</option>
+              {workers.map((id) => (
+                <option key={id} value={id}>
+                  {names[id]}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="状态"
+              value={status}
+              onChange={(e) => {
+                setStatus(e.target.value);
+                setPage(0);
+              }}
+            >
+              <option value="">所有状态</option>
+              {Object.keys(states).map((id) => (
+                <option key={id} value={id}>
+                  {states[id]}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : (
+          <button className="link" onClick={go}>
+            全部记录 <ChevronRight />
+          </button>
+        )}
+      </div>
+      <div className="tablewrap">
+        <table>
+          <thead>
+            <tr>
+              {[
+                "任务类型",
+                "来源",
+                "执行端",
+                "状态",
+                "耗时",
+                "派单时间",
+                "",
+              ].map((x) => (
+                <th key={x}>{x}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {visible.map((j) => (
+              <tr
+                key={j.id}
+                onClick={() => view(j)}
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") view(j);
+                }}
+              >
+                <td>
+                  <span className="brand">
+                    {engineering(j.kind) ? (
+                      <Code2 size={15} />
+                    ) : (
+                      <FileText size={15} />
+                    )}
+                    {kinds[j.kind]}
+                  </span>
+                </td>
+                <td>
+                  <span className="jobOrigin" title={j.origin}>
+                    {j.origin === "Web" ? "工作台" : j.origin}
+                  </span>
+                </td>
+                <td>
+                  <span className="brand">
+                    <Logo id={j.worker} size={18} />
+                    <span>
+                      {names[j.worker]}
+                      {j.label && (
+                        <small className="jobmodel" title={j.model}>
+                          {j.label}
+                        </small>
+                      )}
+                    </span>
+                  </span>
+                </td>
+                <td>
+                  <span className={"state " + j.state}>
+                    <i />
+                    {taskState(j)}
+                  </span>
+                </td>
+                <td>
+                  {j.elapsed ? (j.elapsed / 1000).toFixed(1) + " s" : "--"}
+                </td>
+                <td>{fmt(j.at)}</td>
+                <td>
+                  <ChevronRight size={16} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {!visible.length && (
+        <div className="empty">
+          <Inbox />
+          暂无任务记录
+        </div>
+      )}
+      {all && (
+        <div className="pager">
+          共 {jobs.length} 条{" "}
+          <Button
+            icon={ArrowLeft}
+            label="上一页"
+            disabled={!page}
+            onClick={() => setPage(page - 1)}
+          />
+          {page + 1}
+          <Button
+            icon={ArrowRight}
+            label="下一页"
+            disabled={(page + 1) * 12 >= jobs.length}
+            onClick={() => setPage(page + 1)}
+          />
+        </div>
+      )}
+    </section>
+  );
+}
+function ModelInfo({ id, d, close, save }) {
+  const p = d.providers[id],
+    c = d.config,
+    m = c.manual[id];
+  const [left, setLeft] = useState(m?.left ?? ""),
+    [date, setDate] = useState(m ? localDate(m.reset) : ""),
+    [once, setOnce] = useState(!!m?.auto_once);
+  const editable = ["doubao", "workbuddy"].includes(id);
+  const [cap, setCap] = useState(c.caps[id] || 10);
+  const [model, setModel] = useState(c.models[id]);
+  const rows = [
+    ["接入方式", descriptions[id]],
+    ["最近检查", fmt(p.checked)],
+    [
+      "职责",
+      id === "codex" ? "方案、视觉、拆解与验收" : "文本与工程候选，不可转派",
+    ],
+    [
+      "订阅剩余",
+      p.left == null
+        ? "未提供"
+        : p.left.toFixed(2) + "%" + (p.manual ? "（手填）" : ""),
+    ],
+  ];
+  if (p.reset) rows.push(["额度重置", fmt(p.reset)]);
+  if (id === "codex" && p.tokens)
+    rows.push(
+      ["最近会话累计", p.tokens.toLocaleString() + " Tokens"],
+      ["其中缓存输入", (p.cached || 0).toLocaleString() + " Tokens"],
+      ["快照时间", fmt(new Date(p.sample).getTime() / 1000)],
+    );
+  if (id === "grok")
+    rows.push(
+      ["超额计费", p.billing === "unlimited" ? "不限额" : p.billing || "未知"],
+      [
+        "已产生额外费用",
+        p.cost == null ? "未知" : "$" + (p.cost / 100).toFixed(2),
+      ],
+    );
+  async function apply(remove = false) {
+    const manual = { ...c.manual };
+    if (remove || left === "") delete manual[id];
+    else
+      manual[id] = {
+        left: +left,
+        reset: new Date(date).getTime() / 1000,
+        auto_once: once,
+      };
+    if (
+      await save({
+        ...c,
+        manual,
+        models: { ...c.models, [id]: model },
+        caps: { ...c.caps, [id]: +cap },
+      })
+    )
+      close();
+  }
+  return (
+    <Modal title={names[id] + " · 接入详情"} close={close}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          apply();
+        }}
+      >
+        <div className="formbody">
+          <div className="details">
+            {rows.map(([k, v]) => (
+              <div key={k} className="split">
+                <span>{k}</span>
+                <b>{v}</b>
+              </div>
+            ))}
+          </div>
+          {id !== "codex" && (
+            <ModelSelect
+              d={d}
+              id={id}
+              label="默认模型"
+              value={model}
+              change={setModel}
+            />
+          )}
+          {id === "workbuddy" && (
+            <p className="notice">
+              {p.endpoint} ·{" "}
+              {p.localCatalog ? "本机目录，未在线验证" : "本地兼容接口"}
+            </p>
+          )}
+          {id === "grok" && p.billing === "unlimited" && (
+            <p className="notice warn">
+              平台未设置超额消费上限。本地保护线不能保证单次请求不会跨过额度上限。
+            </p>
+          )}
+          {id !== "codex" && (
+            <label className="split">
+              单日派单上限
+              <input
+                type="number"
+                min="1"
+                max="100"
+                required
+                value={cap}
+                onChange={(e) => setCap(e.target.value)}
+              />
+            </label>
+          )}
+          {editable && (
+            <>
+              <div className="fields">
+                <label>
+                  手填剩余 (%)
+                  <input
+                    type="number"
+                    placeholder="未提供"
+                    min="0"
+                    max="100"
+                    step="0.01"
+                    value={left}
+                    onChange={(e) => setLeft(e.target.value)}
+                  />
+                </label>
+                <label>
+                  重置时间
+                  <input
+                    type="datetime-local"
+                    min={localDate(Date.now() / 1000 + 60)}
+                    required={left !== ""}
+                    value={date}
+                    onChange={(e) => setDate(e.target.value)}
+                  />
+                </label>
+              </div>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  disabled={left === ""}
+                  checked={once && left !== ""}
+                  onChange={(e) => setOnce(e.target.checked)}
+                />
+                允许使用手填额度自动派单一次，派单后清除
+              </label>
+            </>
+          )}
+        </div>
+        <footer>
+          {m && (
+            <button type="button" onClick={() => apply(true)}>
+              清除手填值
+            </button>
+          )}
+          <button type="button" onClick={close}>
+            关闭
+          </button>
+          {id !== "codex" && (
+            <button className="primary" disabled={d.busy}>
+              保存
+            </button>
+          )}
+        </footer>
+      </form>
+    </Modal>
+  );
+}
+function Rules({ d, save }) {
+  const [c, set] = useState(d.config);
+  useEffect(() => set(d.config), [d.config.version]);
+  return (
+    <form
+      className="panel rules"
+      onSubmit={(e) => {
+        e.preventDefault();
+        save(c);
+      }}
+    >
+      <div className="sectionTitle">
+        <h2>调用权限</h2>
+        <button
+          className="primary"
+          disabled={d.busy || JSON.stringify(c) === JSON.stringify(d.config)}
+        >
+          <Check />
+          保存策略
+        </button>
+      </div>
+      <div className="tablewrap">
+        <table>
+          <thead>
+            <tr>
+              <th>发起方 / 接收方</th>
+              {ids.map((id) => (
+                <th key={id}>{names[id]}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {ids.map((id) => (
+              <tr key={id}>
+                <td>
+                  <span className="brand">
+                    <Logo id={id} />
+                    {names[id]}
+                  </span>
+                </td>
+                {ids.map((to) => (
+                  <td key={to}>
+                    {id === to ? (
+                      "—"
+                    ) : id !== "codex" ? (
+                      <LockKeyhole size={15} aria-label="禁止" />
+                    ) : (
+                      <Switch
+                        label={"允许派单给 " + names[to]}
+                        value={c.enabled[to]}
+                        onChange={(val) =>
+                          set({ ...c, enabled: { ...c.enabled, [to]: val } })
+                        }
+                      />
+                    )}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="settings">
+        <h2>派单限制</h2>
+        <div className="split">
+          自动调度
+          <select
+            value={c.mode}
+            onChange={(e) => set({ ...c, mode: e.target.value })}
+          >
+            {Object.keys(modes).map((m) => (
+              <option key={m} value={m}>
+                {modes[m]}
+              </option>
+            ))}
+          </select>
+        </div>
+        <label className="split">
+          额度保护线{" "}
+          <span className="brand">
+            <input
+              type="range"
+              min={10}
+              max={80}
+              value={c.reserve}
+              onChange={(e) => set({ ...c, reserve: +e.target.value })}
+            />
+            {c.reserve}%
+          </span>
+        </label>
+        <label className="split">
+          每日总派单上限
+          <input
+            type="number"
+            min={1}
+            max={100}
+            required
+            value={c.daily || ""}
+            onChange={(e) => set({ ...c, daily: +e.target.value })}
+          />
+        </label>
+        <div className="split">
+          普通任务免余额确认 · 豆包 / WorkBuddy Flash
+          <Switch
+            label="允许积分普通任务"
+            value={c.credits}
+            onChange={(credits) => set({ ...c, credits })}
+          />
+        </div>
+        <div className="split">
+          Agent 派单权限
+          <Switch
+            label="允许 Agent 派单"
+            value={c.mcp}
+            onChange={(mcp) => set({ ...c, mcp })}
+          />
+        </div>
+        <div className="split">
+          方案、视觉与最终验收
+          <span className="brand">
+            <LockKeyhole size={15} />仅 Codex
+          </span>
+        </div>
+        <div className="split">
+          执行端再次派单
+          <span className="brand">
+            <LockKeyhole size={15} />
+            禁止
+          </span>
+        </div>
+      </div>
+    </form>
+  );
+}
+function ModelSelect({ d, id, value, change, label }) {
+  const list = models(d, id);
+  return (
+    <label>
+      {label}
+      <select
+        aria-label={label}
+        value={value || ""}
+        disabled={!list.length}
+        onChange={(e) => change(e.target.value)}
+      >
+        {!list.some((m) => m.id === value) && (
+          <option disabled value={value || ""}>
+            {value ? value + " · 暂不可用" : "暂无目录"}
+          </option>
+        )}
+        {list.map((m) => (
+          <option key={m.id} value={m.id}>
+            {m.name}
+            {list.filter((x) => x.name === m.name).length > 1
+              ? " · " + m.id
+              : ""}
+            {m.id === d.config.models[id] ? "（默认）" : ""}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+function Library({ d, save, edit, show }) {
+  const [id, select] = useState("doubao"),
+    [q, search] = useState("");
+  const p = d.providers[id],
+    list = models(d, id),
+    def = d.config.models[id];
+  const filtered = list
+    .filter((m) =>
+      (m.name + " " + m.id).toLowerCase().includes(q.trim().toLowerCase()),
+    )
+    .sort((a, b) => Number(b.id === def) - Number(a.id === def));
+  return (
+    <section className="panel library">
+      <div className="providers">
+        {workers.map((key) => (
+          <button
+            className={id === key ? "picked" : ""}
+            key={key}
+            onClick={() => {
+              select(key);
+              search("");
+            }}
+          >
+            <Logo id={key} size={22} />
+            {names[key]}
+            <small>{models(d, key).length}</small>
+          </button>
+        ))}
+      </div>
+      <div className="libhead">
+        <div>
+          <b>{names[id]}</b>
+          <Status id={id} p={p} />
+          <small>
+            {p.localCatalog
+              ? "本地快照 · 账号权限未核验"
+              : id === "grok"
+                ? "仅 Grok 自有模型"
+                : p.online
+                  ? "在线目录"
+                  : "目录未连接"}
+          </small>
+        </div>
+        <label className="find">
+          <Search size={16} />
+          <input
+            value={q}
+            onChange={(e) => search(e.target.value)}
+            placeholder="搜索名称或 ID"
+          />
+        </label>
+        <Button icon={Settings2} label="接入设置" onClick={() => edit(id)} />
+      </div>
+      <div className="catalogRow heading">
+        <span>模型 / ID</span>
+        <span>推理强度</span>
+        <span>默认模型</span>
+        <span>操作</span>
+      </div>
+      {filtered.map((m) => (
+        <div className="catalogRow" key={m.id}>
+          <div>
+            <b>{m.name}</b>
+            <small>{m.id}</small>
+          </div>
+          <span>
+            {m.efforts?.map((k) => strength[k]).join(" · ") || "平台默认"}
+          </span>
+          <button
+            className={def === m.id ? "favorite" : ""}
+            disabled={d.busy || def === m.id}
+            title={"设为默认模型：" + m.name}
+            onClick={() =>
+              save({ ...d.config, models: { ...d.config.models, [id]: m.id } })
+            }
+          >
+            <Star size={16} fill={def === m.id ? "currentColor" : "none"} />
+            {def === m.id ? "默认" : "设为默认"}
+          </button>
+          <button
+            disabled={!p.ready || d.busy}
+            onClick={() => show({ new: true, idHint: id, modelHint: m.id })}
+          >
+            <Send size={15} />
+            派单
+          </button>
+        </div>
+      ))}
+      {!filtered.length && (
+        <div className="empty">{q ? "未找到匹配模型" : "暂无可用目录"}</div>
+      )}
+    </section>
+  );
+}
+function Composer({ d, close, submitted, report, initial }) {
+  const [kind, setKind] = useState("summary"),
+    [source, setSource] = useState(""),
+    [worker, setWorker] = useState(
+      initial.idHint ||
+        (d.auto
+          ? "auto"
+          : workers.find((id) => d.providers[id].ready) || "auto"),
+    ),
+    [confirm, setConfirm] = useState(false),
+    [sending, setSending] = useState(false);
+  const [override, change] = useState(initial.modelHint || ""),
+    [effort, setEffort] = useState("");
+  const eng = engineering(kind),
+    auto = eng ? d.engineeringAuto : d.auto;
+  const target = worker === "auto" ? auto : worker;
+  const model = override || d.config.models[target],
+    provider = d.providers[target];
+  const current = models(d, target).find((m) => m.id === model);
+  const valid = target && provider.ready && current;
+  const credit =
+    target &&
+    target !== "grok" &&
+    !eng &&
+    d.config.credits &&
+    provider.left == null &&
+    model === provider.flash;
+  const need = target && target !== "grok" && worker !== "auto" && !credit;
+  function reset() {
+    change("");
+    setEffort("");
+    setConfirm(false);
+  }
+  const reason = d.busy
+    ? "已有任务执行中"
+    : d.syncing
+      ? "正在同步"
+      : d.today >= d.config.daily
+        ? "今日派单已满"
+        : eng && !d.engineeringReady
+          ? "未检测到 Node.js"
+          : !valid
+            ? "暂无可用执行端"
+            : "";
+  async function send(e) {
+    e.preventDefault();
+    if (sending || reason) return;
+    setSending(true);
+    try {
+      const j = await api("dispatch", {
+        kind,
+        worker,
+        source,
+        confirm,
+        expected: target,
+        model,
+        effort,
+      });
+      submitted(j);
+    } catch (e) {
+      report(e.message);
+      setSending(false);
+    }
+  }
+  return (
+    <Modal title="新建任务" close={close}>
+      <form onSubmit={send}>
+        <div className="formbody">
+          <label>
+            任务类型
+            <select
+              value={kind}
+              onChange={(e) => {
+                setKind(e.target.value);
+                if (worker === "auto") reset();
+                else setConfirm(false);
+              }}
+            >
+              {Object.keys(kinds).map((k) => (
+                <option key={k} value={k}>
+                  {kinds[k]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="dispatchFields">
+            <label>
+              执行端
+              <select
+                value={worker}
+                onChange={(e) => {
+                  setWorker(e.target.value);
+                  reset();
+                }}
+              >
+                <option value="auto" disabled={!auto}>
+                  自动调度 · {names[auto] || "不可用"}
+                </option>
+                {workers.map((id) => (
+                  <option key={id} value={id} disabled={!d.providers[id].ready}>
+                    {names[id]}
+                    {!d.providers[id].ready ? " · 不可用" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <ModelSelect
+              d={d}
+              id={target}
+              label="本次模型"
+              value={model}
+              change={(m) => {
+                setWorker(target);
+                reset();
+                change(m);
+              }}
+            />
+          </div>
+          {target === "doubao" && !!current?.efforts?.length && (
+            <label>
+              推理强度
+              <select
+                value={effort}
+                onChange={(e) => setEffort(e.target.value)}
+              >
+                <option value="">模型默认</option>
+                {current.efforts.map((k) => (
+                  <option key={k} value={k}>
+                    {strength[k]}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <label>
+            <div className="split">
+              {eng ? "已授权代码或数据规格" : "待处理原文"}
+              <em>{source.length} / 6000</em>
+            </div>
+            <textarea
+              rows={5}
+              maxLength={6000}
+              placeholder="仅限已授权、非敏感的文本"
+              required
+              value={source}
+              onChange={(e) => setSource(e.target.value)}
+            />
+          </label>
+          {eng && <p className="notice">单文件候选 · 仅归档，待 Codex 复核</p>}
+          {need ? (
+            <label className="check">
+              <input
+                type="checkbox"
+                required
+                checked={confirm}
+                onChange={(e) => setConfirm(e.target.checked)}
+              />
+              非实时余额，确认使用 {names[target]} 一次
+            </label>
+          ) : target === "grok" ? (
+            <p className="notice">
+              {current?.name} · 剩余 {d.providers.grok.left?.toFixed(1)}% ·
+              保护线 {d.config.reserve}%
+              {d.providers.grok.billing === "unlimited"
+                ? " · 平台超额计费不限额"
+                : ""}
+            </p>
+          ) : credit ? (
+            <p className="notice">普通任务 · 余额未提供 · 计入每日派单上限</p>
+          ) : null}
+        </div>
+        <footer>
+          <button type="button" onClick={close}>
+            取消
+          </button>
+          <button
+            className="primary"
+            disabled={
+              !!reason || !source.trim() || sending || (need && !confirm)
+            }
+          >
+            <Send />
+            {reason || "确认派单"}
+          </button>
+        </footer>
+      </form>
+    </Modal>
+  );
+}
+function Result({ id, d, close, report }) {
+  const j = d.jobs.find((j) => j.id === id),
+    [r, set] = useState(null),
+    [erase, ask] = useState(false);
+  useEffect(() => {
+    api("result", { id })
+      .then(set)
+      .catch((e) => report(e.message));
+  }, [j?.state]);
+  const running = !r || r.state === "running";
+  return (
+    <Modal
+      title={
+        (names[j?.worker] || "任务") + " · " + (kinds[j?.kind] || "派单中")
+      }
+      close={close}
+    >
+      <div className="formbody">
+        {j && (
+          <div className="split">
+            <span>
+              #{j.id} · {fmt(j.at)} · {j.size} 字
+              {j.tokens ? " · " + j.tokens + " Tokens" : ""}
+            </span>
+            <b>{taskState(j)}</b>
+          </div>
+        )}
+        {j?.label && (
+          <div className="runmodel">
+            <b>
+              {j.label}
+              {j.effort ? " · " + strength[j.effort] : ""}
+            </b>
+            <small>{j.model}</small>
+          </div>
+        )}
+        {r?.proof && (
+          <div className="proof">
+            <b>
+              {r.proof.collector === "embedded" ? "本机归档" : "AgentDispatch"}{" "}
+              · 已校验文件指纹 · 未运行测试
+            </b>
+            <code>{r.proof.path}</code>
+            <small>SHA-256 · {r.proof.sha256}</small>
+            <button
+              className="link"
+              onClick={() =>
+                navigator.clipboard
+                  .writeText(r.proof.path)
+                  .then(() => report("路径已复制"))
+              }
+            >
+              <Copy />
+              复制路径
+            </button>
+          </div>
+        )}
+        {running ? (
+          <div className="empty">
+            <LoaderCircle className="spin" />
+            执行中
+          </div>
+        ) : (
+          <pre>{r.text || "该结果已清除"}</pre>
+        )}
+      </div>
+      <footer>
+        {!!r?.text && (
+          <>
+            <button
+              onClick={async () => {
+                if (!erase) {
+                  ask(true);
+                  return;
+                }
+                await api("erase", { id });
+                close();
+              }}
+            >
+              <Trash2 />
+              {erase ? "确认清除" : r?.proof ? "清除显示文本" : "清除结果"}
+            </button>
+            <button
+              onClick={async () => {
+                await navigator.clipboard.writeText(r.text);
+                report("已复制");
+              }}
+            >
+              <Copy />
+              复制
+            </button>
+          </>
+        )}
+        <button className="primary" onClick={close}>
+          {running ? "后台执行" : "关闭"}
+        </button>
+      </footer>
+    </Modal>
+  );
+}
+function Analytics({ d }) {
+  const [data, set] = useState(null);
+  useEffect(() => {
+    api("analytics")
+      .then(set)
+      .catch(() => set({ error: true }));
+  }, [d.updated, d.busy]);
+  if (!data || data.error)
+    return <div className="empty">{data ? "无法读取用量" : "正在汇总"}</div>;
+  const p = d.providers.grok;
+  const samples = data.samples.filter((s) => s.reset === p.reset);
+  const rate =
+    p.left == null || !p.reset || p.stale
+      ? null
+      : Math.max(0, p.left - d.config.reserve) /
+        Math.max(1, (p.reset - Date.now() / 1000) / 86400);
+  const start = samples[0]?.at,
+    end = samples.at(-1)?.at;
+  return (
+    <>
+      <section className="panel">
+        <div className="sectionTitle">
+          <h2>Grok · 本周期剩余</h2>
+          <em>
+            {p.stale ? "历史快照" : p.reset ? countdown(p.reset) : "暂无记录"}
+          </em>
+        </div>
+        <div className="usage">
+          <div>
+            <small>剩余额度</small>
+            <b>{p.left != null ? p.left.toFixed(2) + "%" : "--"}</b>
+          </div>
+          <div>
+            <small>保护线以上可用</small>
+            <b>
+              {rate != null
+                ? Math.max(0, p.left - d.config.reserve).toFixed(2) + "%"
+                : "--"}
+            </b>
+          </div>
+          <div>
+            <small>日均可用（估算）</small>
+            <b>{rate != null ? rate.toFixed(2) + "%" : "--"}</b>
+          </div>
+        </div>
+        {samples.length > 1 ? (
+          <div className="trend">
+            <svg viewBox="0 0 700 125" preserveAspectRatio="none">
+              <polyline
+                points={samples
+                  .map((s) =>
+                    [
+                      (700 * (s.at - start)) / (end - start),
+                      120 - 1.15 * s.left,
+                    ].join(","),
+                  )
+                  .join(" ")}
+                stroke="#087e66"
+                strokeWidth="2"
+                fill="none"
+                vectorEffect="non-scaling-stroke"
+              />
+            </svg>
+            <div className="split">
+              <em>
+                {fmt(start)} · {samples[0].left.toFixed(2)}%
+              </em>
+              <em>
+                {fmt(end)} · {samples.at(-1).left.toFixed(2)}%
+              </em>
+            </div>
+          </div>
+        ) : (
+          <p className="empty">
+            <Clock3 />
+            每小时保留一个采样点，暂无趋势
+          </p>
+        )}
+      </section>
+      <section className="panel">
+        <div className="sectionTitle">
+          <h2>近 30 天派单用量</h2>
+          <em>仅本机 AI Hub</em>
+        </div>
+        <div className="tablewrap">
+          <table>
+            <thead>
+              <tr>
+                {[
+                  "日期",
+                  "执行端",
+                  "派单",
+                  "完成",
+                  "原文字数",
+                  "已上报 Tokens",
+                ].map((t) => (
+                  <th key={t}>{t}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {data.days.map((j) => (
+                <tr key={j.day + j.worker}>
+                  <td>{j.day}</td>
+                  <td>
+                    <span className="brand">
+                      <Logo id={j.worker} size={18} />
+                      {names[j.worker]}
+                    </span>
+                  </td>
+                  <td>{j.calls}</td>
+                  <td>{j.done}</td>
+                  <td>{j.size}</td>
+                  <td>{j.tokens ?? "未提供"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {!data.days.length && <div className="empty">暂无派单记录</div>}
+      </section>
+    </>
+  );
+}
+function Connect({ d, report, go }) {
+  const [info, setInfo] = useState(null),
+    [client, setClient] = useState("codex"),
+    [format, setFormat] = useState(0),
+    [kind, setKind] = useState("summary"),
+    [preview, setPreview] = useState(null),
+    [pending, setPending] = useState(false);
+  useEffect(() => {
+    api("connection")
+      .then(setInfo)
+      .catch((e) => setInfo({ error: e.message }));
+  }, []);
+  useEffect(() => {
+    setPreview(null);
+  }, [kind, client, d.config.version, d.updated]);
+  if (!info) return <LoaderCircle className="spin" />;
+  if (info.error) return <p className="notice warn">{info.error}</p>;
+  const valid = /^[a-zA-Z0-9_.-]{1,64}$/.test(client);
+  const args = ["--client", client, "mcp"];
+  const exe = "'" + info.exe.replaceAll("'", "''") + "'";
+  const snippet = [
+    JSON.stringify(
+      { mcpServers: { "ai-hub": { command: info.exe, args } } },
+      null,
+      2,
+    ),
+    "codex mcp add ai-hub -- " + exe + " --client '" + client + "' mcp",
+    "'" +
+      JSON.stringify({ kind }) +
+      "' | & " +
+      exe +
+      " --client '" +
+      client +
+      "' preview",
+  ][format];
+  const check = async () => {
+    setPending(true);
+    try {
+      setPreview(await api("agent", { client, op: "preview", args: { kind } }));
+    } catch (e) {
+      setPreview({ error: e.message });
+    } finally {
+      setPending(false);
+    }
+  };
+  return (
+    <div className="agentGrid">
+      <section className="panel agentPane">
+        <div className="split">
+          <h2>客户端配置</h2>
+          <span className="status green">
+            <i />
+            本机 · v{info.version}
+          </span>
+        </div>
+        <label>
+          客户端标识
+          <input
+            value={client}
+            maxLength={64}
+            disabled={pending}
+            onChange={(e) => setClient(e.target.value)}
+          />
+        </label>
+        <div className="modes">
+          {["MCP JSON", "Codex CLI", "PowerShell"].map((label, i) => (
+            <button
+              key={label}
+              className={format === i ? "picked" : ""}
+              onClick={() => setFormat(i)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {valid ? (
+          <div className="snippet">
+            <Button
+              icon={Copy}
+              label="复制配置"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(snippet);
+                  report("已复制");
+                } catch {
+                  report("无法访问剪贴板");
+                }
+              }}
+            />
+            <pre>{snippet}</pre>
+          </div>
+        ) : (
+          <p className="notice warn">
+            标识限 1 至 64 个英文字母、数字、点、下划线或连字符。
+          </p>
+        )}
+      </section>
+      <section className="panel agentPane">
+        <div className="split">
+          <h2>调度预览</h2>
+          <span className="status">不调用模型</span>
+        </div>
+        <div className="split">
+          派单权限
+          <button className="link" onClick={() => go(2)}>
+            {d.config.mcp ? "已开启" : "已关闭"}
+            <ChevronRight size={16} />
+          </button>
+        </div>
+        <div className="split">
+          调度策略<b>{modes[d.config.mode]}</b>
+        </div>
+        <div className="split">
+          今日派单
+          <b>
+            {d.today} / {d.config.daily}
+          </b>
+        </div>
+        <div className="split">
+          工程归档
+          <b>
+            {info.system.node
+              ? info.system.collector === "embedded"
+                ? "本机归档"
+                : "AgentDispatch"
+              : "缺少 Node.js"}
+          </b>
+        </div>
+        <label>
+          任务类型
+          <select
+            value={kind}
+            disabled={pending}
+            onChange={(e) => setKind(e.target.value)}
+          >
+            {Object.entries(kinds).map(([key, label]) => (
+              <option key={key} value={key}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          className="primary"
+          disabled={pending || !valid || !d.config.mcp || d.syncing || d.busy}
+          onClick={check}
+        >
+          <Workflow />
+          {pending
+            ? "预览中"
+            : d.syncing
+              ? "正在同步"
+              : d.busy
+                ? "执行端忙碌"
+                : "预览派单"}
+        </button>
+        {preview &&
+          (preview.error ? (
+            <p className="notice warn">{preview.error}</p>
+          ) : (
+            <div className="proof">
+              <b className="brand">
+                <Logo id={preview.worker} size={18} />
+                {names[preview.worker]} · 未发送
+              </b>
+              <code>{preview.model}</code>
+            </div>
+          ))}
+      </section>
+    </div>
+  );
+}
+function App() {
+  const [d, setData] = useState(null),
+    [tab, setTab] = useState(0),
+    [modal, show] = useState(null),
+    [msg, setMsg] = useState(""),
+    [offline, setOffline] = useState(false),
+    [menu, setMenu] = useState(false);
+  const timer = useRef(null);
+  function report(s) {
+    clearTimeout(timer.current);
+    setMsg(s);
+    timer.current = setTimeout(() => setMsg(""), 3000);
+  }
+  async function load() {
+    try {
+      setData(await api("state"));
+      setOffline(false);
+    } catch {
+      setOffline(true);
+    }
+  }
+  useEffect(() => {
+    load();
+    const t = setInterval(load, d?.busy || d?.syncing ? 1200 : 8000);
+    return () => clearInterval(t);
+  }, [d?.busy, d?.syncing]);
+  async function save(c) {
+    try {
+      setData(await api("config", c));
+      report("设置已保存");
+      return true;
+    } catch (e) {
+      report(e.message);
+      return false;
+    }
+  }
+  function go(i) {
+    setTab(i);
+    setMenu(false);
+    window.scrollTo(0, 0);
+  }
+  const edit = (id) => {
+      show({ id });
+      setMenu(false);
+    },
+    view = (j) => show({ job: j.id }),
+    close = () => show(null);
+  if (!d)
+    return (
+      <div className="loading">
+        {offline ? (
+          <button onClick={load}>重新连接本地服务</button>
+        ) : (
+          <LoaderCircle className="spin" />
+        )}
+      </div>
+    );
+  return (
+    <>
+      {menu && <div className="scrim" onClick={() => setMenu(false)} />}
+      <aside className={menu ? "open" : ""}>
+        <div className="identity">
+          <Logo id="hub" size={35} />
+          AI Hub
+        </div>
+        <nav>
+          {nav.map(([name, Icon], i) => (
+            <button
+              key={i}
+              className={i === tab ? "active" : ""}
+              onClick={() => go(i)}
+            >
+              <Icon size={18} />
+              {name}
+            </button>
+          ))}
+        </nav>
+        <div className="sidegroup">
+          <h3>模型节点</h3>
+          {ids.map((id) => (
+            <button key={id} onClick={() => edit(id)}>
+              <Logo id={id} size={19} />
+              {names[id]}
+              <i className={d.providers[id].online ? "up" : ""} />
+            </button>
+          ))}
+        </div>
+        <div className="bottom">
+          <Server size={19} />
+          <div>
+            <b>本地服务</b>
+            <small>127.0.0.1:19427</small>
+          </div>
+          <i className={offline ? "" : "up"} />
+        </div>
+      </aside>
+      <main>
+        <div className="content">
+          <header className="top">
+            <Button
+              cls="hamb"
+              icon={Menu}
+              label="导航"
+              onClick={() => setMenu(true)}
+            />
+            <h1>{nav[tab][0]}</h1>
+            <div className="tools">
+              <span>
+                {offline
+                  ? "已断开"
+                  : d.syncing
+                    ? "同步中"
+                    : "更新于 " + time(d.updated)}
+              </span>
+              <Button
+                label="同步用量"
+                cls={d.syncing ? "refreshing" : ""}
+                icon={RefreshCw}
+                disabled={d.syncing || d.busy}
+                onClick={async () => {
+                  try {
+                    await api("refresh");
+                    load();
+                  } catch {
+                    report("连接失败");
+                  }
+                }}
+              />
+              <button
+                className="primary"
+                disabled={offline}
+                onClick={() => show({ new: true })}
+              >
+                <Plus />
+                新建任务
+              </button>
+            </div>
+          </header>
+          {offline && (
+            <p className="notice warn">
+              本地服务已断开，当前显示最后一次同步的数据。
+            </p>
+          )}
+          {tab === 0 && (
+            <>
+              <div className="stats">
+                {ids.map((id) => (
+                  <Stat key={id} id={id} d={d} open={() => edit(id)} />
+                ))}
+              </div>
+              <div className="middle">
+                <Circuit d={d} edit={edit} go={() => go(2)} />
+                <Quick d={d} save={save} go={() => go(2)} />
+              </div>
+              <HistoryView d={d} go={() => go(1)} view={view} />
+            </>
+          )}
+          {tab === 1 && <HistoryView d={d} all view={view} />}
+          {tab === 2 && <Rules d={d} save={save} />}
+          {tab === 3 && <Library d={d} save={save} edit={edit} show={show} />}
+          {tab === 4 && <Analytics d={d} />}
+          {tab === 5 && <Connect d={d} report={report} go={go} />}
+        </div>
+      </main>
+      {modal?.id && <ModelInfo id={modal.id} d={d} close={close} save={save} />}
+      {modal?.new && (
+        <Composer
+          initial={modal}
+          d={d}
+          report={report}
+          close={close}
+          submitted={(j) => {
+            view(j);
+            load();
+          }}
+        />
+      )}
+      {modal?.job && (
+        <Result id={modal.job} d={d} close={close} report={report} />
+      )}
+      {msg && <Toast msg={msg} />}
+    </>
+  );
+}
+function Toast({ msg }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    ref.current?.showPopover();
+  }, [msg]);
+  return (
+    <div ref={ref} popover="manual" className="toast" role="status">
+      {msg}
+    </div>
+  );
+}
+createRoot(document.getElementById("root")).render(<App />);

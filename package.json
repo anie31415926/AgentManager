@@ -1,0 +1,6 @@
+{
+ "private":true,
+ "scripts":{"build":"esbuild ui/main.tsx --bundle --minify --outdir=static --entry-names=app"},
+ "dependencies":{"react":"^19.2.0","react-dom":"^19.2.0","lucide-react":"^1.0.0"},
+ "devDependencies":{"esbuild":"^0.27.0","@lobehub/icons-static-svg":"1.107.0","playwright-core":"^1.60.0"}
+}
