@@ -1652,6 +1652,248 @@ dialog footer {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+.scorePanel .sectionTitle {
+  min-height: 64px;
+  height: auto;
+  flex-wrap: wrap;
+  padding-block: 10px;
+}
+.scorePanel select {
+  font-size: 13px;
+  padding: 7px 10px;
+}
+.ratingGrid,
+.workerScores {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 6px 22px 0;
+}
+.ratingGroup {
+  display: grid;
+  grid-template-columns: 116px minmax(0, 1fr);
+  gap: 18px;
+  align-items: center;
+  padding: 5px 26px 5px 0;
+}
+.ratingGroup.reflection {
+  border-left: 1px solid var(--line);
+  padding: 5px 0 5px 26px;
+}
+.ratingGroup strong {
+  display: inline-block;
+  margin: 6px 4px 5px 0;
+  font-size: 28px;
+  color: var(--green);
+  font-weight: 650;
+}
+.ratingGroup small,
+.workRow small {
+  display: block;
+}
+.dimensions {
+  display: grid;
+  gap: 13px;
+}
+.dimensions > div {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 23px;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.dimensions b {
+  text-align: right;
+  color: var(--ink);
+}
+.dimensions > div > div,
+.ratingMeter {
+  height: 6px;
+  background: #edf1f4;
+  border-radius: 3px;
+}
+.dimensions i,
+.ratingMeter i {
+  height: 100%;
+  display: block;
+  background: var(--green);
+  border-radius: 3px;
+}
+.reflection strong {
+  color: #426ca6;
+}
+.reflection i {
+  background: #557fb4;
+}
+.scoreLegend {
+  padding: 16px 22px;
+  line-height: 1.6;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.workRow {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr auto;
+  gap: 22px;
+  border-top: 1px solid var(--line);
+  padding: 16px 22px;
+  font-size: 13px;
+  line-height: 1.7;
+  align-items: start;
+  overflow-wrap: anywhere;
+}
+.workRow p {
+  margin-top: 5px;
+  white-space: pre-wrap;
+}
+.workTitle {
+  overflow-wrap: anywhere;
+}
+.workRow .link {
+  min-height: 32px;
+  color: var(--green);
+}
+.workerScores {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0;
+  padding: 0 8px;
+}
+.workerScores button {
+  display: grid;
+  gap: 11px;
+  text-align: left;
+  justify-content: stretch;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 12px 16px;
+  border-radius: 6px;
+}
+.workerScores button:hover {
+  background: var(--bg);
+}
+.workerScores button[aria-pressed="true"] {
+  background: var(--tint);
+}
+.workerScores .split {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.scoreTable th,
+.scoreTable td {
+  padding: 10px 13px;
+  text-align: center;
+  color: var(--ink);
+}
+.scoreTable th:first-child,
+.scoreTable td:first-child {
+  text-align: left;
+  padding-left: 22px;
+}
+.starField > div {
+  display: flex;
+}
+.starField button {
+  color: #9dabb3;
+  width: 36px;
+  height: 36px;
+}
+.starField .lit {
+  color: #d48b13;
+}
+.starField button:hover {
+  color: #a86800;
+}
+.ratingFooter {
+  flex-wrap: wrap;
+}
+.ratingFooter .icon {
+  margin-right: auto;
+  color: #af3c32;
+}
+@media (max-width: 1000px) {
+  .ratingGrid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .ratingGroup,
+  .ratingGroup.reflection {
+    padding: 0;
+    border: 0;
+  }
+  .ratingGroup.reflection {
+    border-top: 1px solid var(--line);
+    padding-top: 14px;
+  }
+}
+@media (max-width: 740px) {
+  .workRow {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    padding: 13px 16px;
+  }
+  .workRow .link {
+    grid-area: 1/2;
+    justify-self: end;
+  }
+  .workTitle {
+    grid-column: 1/2;
+  }
+  .workerScores {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .workerScores button {
+    padding: 10px;
+    gap: 8px;
+  }
+  .ratingGrid,
+  .scoreLegend {
+    padding-inline: 16px;
+  }
+  .ratingGroup {
+    grid-template-columns: 90px minmax(0, 1fr);
+    gap: 12px;
+  }
+  .dimensions > div {
+    gap: 8px;
+    font-size: 12px;
+  }
+  .scorePanel .sectionTitle {
+    padding-inline: 16px;
+  }
+  .scorePanel .primary {
+    padding-inline: 10px;
+    font-size: 13px;
+  }
+  .ratingGroup strong {
+    font-size: 24px;
+  }
+  .scoreTable th,
+  .scoreTable td {
+    padding: 8px;
+  }
+}
+@media (max-width: 390px) {
+  .starField button {
+    width: 30px;
+  }
+  .scorePanel .sectionTitle h2 {
+    font-size: 14px;
+  }
+  .scorePanel .sectionTitle {
+    padding-inline: 12px;
+  }
+  .ratingGrid,
+  .scoreLegend {
+    padding-inline: 12px;
+  }
+  .ratingFooter button {
+    font-size: 13px;
+    padding-inline: 6px;
+  }
+  .ratingFooter {
+    padding-inline: 12px;
+    gap: 3px;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   * {
     animation: none !important;

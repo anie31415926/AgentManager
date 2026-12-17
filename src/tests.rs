@@ -235,6 +235,86 @@ fn batch_preview_pins_and_atomic_rejection() {
     assert!(call("batch-preview", tasks).is_err());
     assert_eq!(hub.lock().unwrap().count().unwrap(), 0);
 }
+#[test]
+fn codex_feedback_is_independent_and_revision_checked() {
+    let hub = Arc::new(Mutex::new(sample()));
+    let ask = |client: &str, op: &str, args: Value| {
+        agent::route(hub.clone(), json!({"client":client,"op":op,"args":args}))
+    };
+    let rate = |edit: Value| api(hub.clone(), "/api/rate", &edit.to_string());
+    let data = || api(hub.clone(), "/api/scores", "{}").unwrap();
+    let r = json!({"quality":4,"fit":5,"efficiency":3,"note":"verified"});
+    let entry = json!({"key":"demo","title":"Example","reflection":r});
+    assert!(ask("other", "reflect", entry.clone()).is_err());
+    assert!(ask("codex", "rate", json!({})).is_err());
+    assert_eq!(
+        ask("codex", "reflect", entry.clone()).unwrap()["reused"],
+        false
+    );
+    assert_eq!(
+        ask("codex", "reflect", entry.clone()).unwrap()["reused"],
+        true
+    );
+    assert!(data()["records"][0]["rating"].is_null());
+    assert_eq!(
+        ask("codex", "feedback", json!({})).unwrap()["feedback"],
+        json!([])
+    );
+    let mut amended = entry.clone();
+    amended["title"] = json!("Something else");
+    assert!(ask("codex", "reflect", amended).is_err());
+    let mut edit = json!({"action":"update","id":1,"revision":0,"rating":r});
+    edit["rating"]["fit"] = json!(6);
+    assert!(rate(edit.clone()).is_err());
+    edit["rating"]["fit"] = json!(2);
+    rate(edit.clone()).unwrap();
+    assert!(rate(edit).is_err());
+    let v = data();
+    assert_eq!(v["records"][0]["reflection"]["fit"], 5);
+    assert_eq!(v["records"][0]["rating"]["fit"], 2);
+    assert_eq!(
+        ask("codex", "feedback", json!({})).unwrap()["feedback"][0]["rating"]["fit"],
+        2
+    );
+    assert!(ask("other", "feedback", json!({})).is_err());
+    rate(json!({"action":"retract","id":1,"revision":1})).unwrap();
+    assert!(data()["records"][0]["rating"].is_null());
+    rate(json!({"action":"delete","id":1,"revision":2})).unwrap();
+    assert_eq!(data()["records"], json!([]));
+    rate(json!({"action":"create","title":"Standalone","rating":r})).unwrap();
+    assert!(data()["records"][0]["reflection"].is_null());
+    assert_eq!(hub.lock().unwrap().count().unwrap(), 0);
+}
+
+#[test]
+fn team_scores_count_unrated_separately() {
+    let h = sample();
+    for (n, state) in ["done", "done", "done", "failed"].iter().enumerate() {
+        h.db.execute("INSERT INTO jobs(id,day,worker,kind,state,result) VALUES(?,?,'doubao','summary',?,'text')",params![n+1,today(),state]).unwrap();
+        h.db.execute(
+            "INSERT INTO runs(job,model,label) VALUES(?,'demo','Example')",
+            [n + 1],
+        )
+        .unwrap();
+    }
+    h.review(&json!({"id":1,"verdict":"edited"}), None).unwrap();
+    h.review(&json!({"id":2,"verdict":"rejected"}), None)
+        .unwrap();
+    h.review(&json!({"id":2,"verdict":"accepted"}), None)
+        .unwrap();
+    let data = h.scores(7).unwrap();
+    let row = &data["workers"][0];
+    assert_eq!(row["done"], 3);
+    assert_eq!(row["reviewed"], 2);
+    assert_eq!(row["accepted"], 1);
+    assert_eq!(row["edited"], 1);
+    assert_eq!(row["rejected"], 0);
+    assert_eq!(row["human"], 2);
+    h.db.execute("UPDATE jobs SET day='2001-01-01'", [])
+        .unwrap();
+    assert_eq!(h.scores(90).unwrap()["workers"], json!([]));
+    assert!(h.scores(0).is_err());
+}
 fn sample() -> Hub {
     let mut h = Hub::open(Connection::open_in_memory().unwrap()).unwrap();
     for id in IDS {

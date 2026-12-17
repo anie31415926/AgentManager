@@ -44,7 +44,7 @@ pub fn initialize(h: &mut Hub) -> Result<()> {
     }
     Ok(())
 }
-fn valid_name(s: &str) -> bool {
+pub(super) fn valid_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.bytes()
@@ -62,6 +62,10 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
     let origin = format!("Agent:{client}");
     let args = req["args"].clone();
     match req["op"].as_str().unwrap_or_default() {
+        "reflect" if client == "codex" => {
+            hub.lock().unwrap().reflect(serde_json::from_value(args)?)
+        }
+        "feedback" if client == "codex" => hub.lock().unwrap().feedback(),
         "status" | "doctor" => {
             let h = hub.lock().unwrap();
             let mut v = h.state()?;
@@ -252,6 +256,7 @@ pub fn invoke(client: &str, op: &str, args: Value) -> Result<Value> {
     Ok(v)
 }
 fn usage() {
+    println!("Codex only: reflect (UTF-8 JSON on stdin) | feedback (latest human ratings)");
     println!("Batch: batch-preview | batch   Read up to three tasks as UTF-8 JSON on stdin");
     println!("Review: AI-Hub.exe [--client NAME] review ID accepted|edited|rejected|unrated");
     println!("AI Hub {VERSION} (Windows x64)\nAI-Hub.exe [--client NAME] COMMAND\n  doctor | status | models WORKER | jobs | result ID [WAIT_SECONDS]\n  preview | dispatch        Read one UTF-8 JSON task on stdin\n  batch-preview | batch     Read UTF-8 JSON with tasks array on stdin\n  review ID VERDICT\n  mcp                       Start stdio MCP\n  mcp-config                Print MCP configuration for this location\n  export-policy             Print portable policy without manual balances\n  serve                     Run the dashboard on http://{ADDR}");
@@ -274,7 +279,7 @@ fn action(client: &str, op: &str, rest: &[String]) -> Result<Value> {
             policy.pricing.portable();
             return Ok(json!(policy));
         }
-        "doctor" | "status" | "jobs" => json!({}),
+        "doctor" | "status" | "jobs" | "feedback" => json!({}),
         "models" => json!({"worker":rest.first()}),
         "review" => {
             json!({"id":rest.first().ok_or("需要任务编号")?.parse::<i64>()?,"verdict":rest.get(1)})
@@ -282,7 +287,7 @@ fn action(client: &str, op: &str, rest: &[String]) -> Result<Value> {
         "result" => {
             json!({"id":rest.first().ok_or("需要任务编号")?.parse::<i64>()?,"wait":rest.get(1).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(0)})
         }
-        "preview" | "dispatch" | "batch" | "batch-preview" => {
+        "preview" | "dispatch" | "batch" | "batch-preview" | "reflect" => {
             let mut text = String::new();
             io::stdin().take(128001).read_to_string(&mut text)?;
             if text.len() > 128000 {

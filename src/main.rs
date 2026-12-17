@@ -19,6 +19,7 @@ use providers as executor;
 #[cfg(test)]
 use tests::offline as executor;
 mod routing;
+mod scores;
 use routing::{Budget, Pricing};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -152,6 +153,9 @@ impl Hub {
         CREATE TABLE IF NOT EXISTS requests(client TEXT,request_id TEXT,job INTEGER UNIQUE,PRIMARY KEY(client,request_id));
         CREATE TABLE IF NOT EXISTS codebuddy_usage(job INTEGER PRIMARY KEY,credits REAL);
         CREATE TABLE IF NOT EXISTS reviews(job INTEGER PRIMARY KEY,verdict TEXT NOT NULL,reviewer TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS codex_work(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT UNIQUE, day TEXT NOT NULL, at INTEGER NOT NULL,
+            title TEXT NOT NULL, reflection TEXT, rating TEXT, revision INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS decisions(job INTEGER PRIMARY KEY,estimate REAL,data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,data TEXT);
         CREATE TABLE IF NOT EXISTS runs(job INTEGER PRIMARY KEY, model TEXT NOT NULL, label TEXT NOT NULL, effort TEXT, proof TEXT);
@@ -702,6 +706,12 @@ fn api(hub: Shared, path: &str, body: &str) -> Result<Value> {
         "/api/connection" => Ok(agent::connection()),
         "/api/state" => hub.lock().unwrap().state(),
         "/api/analytics" => hub.lock().unwrap().analytics(),
+        "/api/scores" => hub.lock().unwrap().scores(
+            serde_json::from_str::<Value>(body)?["days"]
+                .as_i64()
+                .unwrap_or(30),
+        ),
+        "/api/rate" => hub.lock().unwrap().rate(serde_json::from_str(body)?),
         "/api/preview" => {
             let job: Job = serde_json::from_str(body)?;
             let h = hub.lock().unwrap();

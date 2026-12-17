@@ -34,6 +34,7 @@ import {
   Code2,
   Settings2,
   Wallet,
+  ChartNoAxesColumn,
 } from "lucide-react";
 import "./ui.css";
 
@@ -53,6 +54,7 @@ const nav = [
   ["用量分析", Activity],
   ["Agent 接入", Plug],
   ["成本调度", Wallet],
+  ["团队评分", ChartNoAxesColumn],
 ];
 const kinds = {
   summary: "文本摘要",
@@ -1939,6 +1941,431 @@ function Result({ id, d, close, report, load }) {
     </Modal>
   );
 }
+const dimensions = {
+  quality: "结果质量",
+  fit: "需求契合",
+  efficiency: "执行效率",
+};
+const marks = Object.keys(dimensions);
+const average = (xs) =>
+  xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
+const ratingScore = (r) =>
+  r && marks.every((k) => r[k])
+    ? Math.round(20 * average(marks.map((k) => r[k])))
+    : null;
+const adoptionScore = (rows) => {
+  const n = rows.reduce((n, r) => n + r.reviewed, 0);
+  return n
+    ? Math.round(
+        rows.reduce((sum, r) => sum + 100 * r.accepted + 50 * r.edited, 0) / n,
+      )
+    : null;
+};
+function ScoreEditor({ record, onSave, close }) {
+  const [title, setTitle] = useState(record.title || "");
+  const [r, setRating] = useState(
+    record.rating || { quality: 0, fit: 0, efficiency: 0, note: "" },
+  );
+  const [busy, setBusy] = useState(false),
+    [error, fail] = useState(""),
+    [removing, remove] = useState(false);
+  async function send(action) {
+    if (busy) return;
+    setBusy(true);
+    const args = record.id
+      ? { id: record.id, revision: record.revision }
+      : { title };
+    if (action === "update" || action === "create") args.rating = r;
+    try {
+      await api("rate", { action, ...args });
+      onSave(action);
+    } catch (e) {
+      fail(e.message);
+      setBusy(false);
+    }
+  }
+  const score = ratingScore(r);
+  return (
+    <Modal title={removing ? "删除交付记录" : "给 Codex 评分"} close={close}>
+      {removing ? (
+        <>
+          <div className="formbody">
+            <p className="notice warn">删除「{title}」及其全部评分？</p>
+            {error && <p role="alert">{error}</p>}
+          </div>
+          <footer>
+            <button onClick={() => remove(false)}>取消</button>
+            <button
+              className="primary"
+              disabled={busy}
+              onClick={() => send("delete")}
+            >
+              确认删除
+            </button>
+          </footer>
+        </>
+      ) : (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (score && title.trim()) send(record.id ? "update" : "create");
+          }}
+        >
+          <div className="formbody">
+            {record.id ? (
+              <b className="workTitle">{title}</b>
+            ) : (
+              <label>
+                交付名称
+                <input
+                  required
+                  maxLength={80}
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="任务或交付成果"
+                />
+              </label>
+            )}
+            {Object.entries(dimensions).map(([k, name]) => (
+              <div
+                key={k}
+                className="split starField"
+                role="group"
+                aria-label={name}
+              >
+                <span>{name}</span>
+                <div>
+                  {[1, 2, 3, 4, 5].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      className={r[k] >= n ? "lit" : ""}
+                      aria-pressed={r[k] === n}
+                      title={name + " " + n + " 星"}
+                      aria-label={name + " " + n + " 星"}
+                      onClick={() => setRating({ ...r, [k]: n })}
+                    >
+                      <Star
+                        size={23}
+                        fill={r[k] >= n ? "currentColor" : "none"}
+                      />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+            <label>
+              反馈与改进建议（选填）
+              <textarea
+                maxLength={300}
+                value={r.note}
+                onChange={(e) => setRating({ ...r, note: e.target.value })}
+                rows={3}
+              />
+            </label>
+            <div className="split">
+              <span>三项等权 · 满分 100</span>
+              <b>{score == null ? "待评" : score + " 分"}</b>
+            </div>
+            {error && (
+              <p role="alert" className="notice warn">
+                {error}
+              </p>
+            )}
+          </div>
+          <footer className="ratingFooter">
+            {record.id && (
+              <button
+                type="button"
+                className="icon"
+                title="删除交付记录"
+                disabled={busy}
+                onClick={() => remove(true)}
+              >
+                <Trash2 />
+              </button>
+            )}
+            {record.rating && record.reflection && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => send("retract")}
+              >
+                撤销评分
+              </button>
+            )}
+            <button type="button" onClick={close}>
+              取消
+            </button>
+            <button
+              className="primary"
+              disabled={busy || !score || !title.trim()}
+            >
+              保存评分
+            </button>
+          </footer>
+        </form>
+      )}
+    </Modal>
+  );
+}
+function RatingGroup({ records, field, label }) {
+  const ratings = records.map((x) => x[field]).filter(Boolean);
+  const averages = marks.map((k) => average(ratings.map((r) => r[k])));
+  const total = ratings.length ? Math.round(20 * average(averages)) : null;
+  return (
+    <div className={"ratingGroup " + field}>
+      <div>
+        <div>{label}</div>
+        <strong>{total ?? "待评"}</strong>
+        {total != null && <em> / 100</em>}
+        <small>{ratings.length} 条评价</small>
+      </div>
+      <div className="dimensions">
+        {marks.map((k, i) => (
+          <div key={k}>
+            <span>{dimensions[k]}</span>
+            <div>
+              <i style={{ width: (averages[i] || 0) * 20 + "%" }} />
+            </div>
+            <b>{averages[i]?.toFixed(1) ?? "–"}</b>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+function Scores({ d, report, go }) {
+  const [days, setDays] = useState(30),
+    [data, setData] = useState(null),
+    [error, fail] = useState(""),
+    [editor, edit] = useState(null);
+  const [version, refresh] = useState(0),
+    [limit, more] = useState(5),
+    [filter, filterBy] = useState("");
+  useEffect(() => {
+    let current = true;
+    api("scores", { days })
+      .then((v) => {
+        if (current) {
+          setData(v);
+          fail("");
+        }
+      })
+      .catch((e) => {
+        if (current) fail(e.message);
+      });
+    return () => {
+      current = false;
+    };
+  }, [days, d, version]);
+  if (error) return <p className="notice warn">{error}</p>;
+  if (data?.days !== days)
+    return (
+      <div className="empty">
+        <LoaderCircle className="spin" />
+      </div>
+    );
+  const rows = data.workers.filter((r) => !filter || filter === r.worker);
+  return (
+    <>
+      <section className="panel scorePanel">
+        <div className="sectionTitle">
+          <h2 className="brand">
+            <Logo id="codex" />
+            Codex · 交付评分
+          </h2>
+          <select
+            aria-label="评分周期"
+            value={days}
+            onChange={(e) => {
+              setDays(+e.target.value);
+              more(5);
+            }}
+          >
+            {[7, 30, 90].map((n) => (
+              <option key={n} value={n}>
+                近 {n} 天
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="ratingGrid">
+          <RatingGroup records={data.records} field="rating" label="你的评分" />
+          <RatingGroup
+            records={data.records}
+            field="reflection"
+            label="Codex 自评"
+          />
+        </div>
+        <div className="scoreLegend">
+          <small>单项 5 星 · 三项等权折算为百分制 · 自评独立统计</small>
+        </div>
+      </section>
+      <section className="panel scorePanel">
+        <div className="sectionTitle">
+          <h2>
+            交付复盘 <em>{data.records.length} 项</em>
+          </h2>
+          <button className="primary" onClick={() => edit({})}>
+            <Star size={16} />给 Codex 评分
+          </button>
+        </div>
+        {data.records.length === 0 && (
+          <div className="empty">本期暂无交付记录</div>
+        )}
+        {data.records.slice(0, limit).map((x) => (
+          <div className="workRow" key={x.id}>
+            <div className="workTitle">
+              <b>{x.title}</b>
+              <small>{fmt(x.at)}</small>
+            </div>
+            {["rating", "reflection"].map((field) => (
+              <div key={field}>
+                <div className="brand">
+                  <small>{field === "rating" ? "你的评分" : "自评"}</small>
+                  <b>{ratingScore(x[field]) ?? "待评"}</b>
+                </div>
+                {x[field] && (
+                  <small>
+                    {marks
+                      .map((k) => dimensions[k].slice(2) + " " + x[field][k])
+                      .join(" · ")}
+                  </small>
+                )}
+                {x[field]?.note && <p>{x[field].note}</p>}
+              </div>
+            ))}
+            <button className="link" onClick={() => edit(x)}>
+              {x.rating ? "编辑" : "评分"}
+              <ChevronRight />
+            </button>
+          </div>
+        ))}
+        {limit < data.records.length && (
+          <div className="pager">
+            <button className="link" onClick={() => more(limit + 10)}>
+              更多记录
+              <ChevronRight />
+            </button>
+          </div>
+        )}
+      </section>
+      <section className="panel scorePanel">
+        <div className="sectionTitle">
+          <h2>执行端 · 采用评分</h2>
+          <button className="link" onClick={() => go(1)}>
+            任务记录
+            <ChevronRight />
+          </button>
+        </div>
+        <div className="workerScores">
+          {workers.map((id) => {
+            const group = data.workers.filter((r) => r.worker === id);
+            const count = (key) => group.reduce((n, r) => n + r[key], 0);
+            const score = adoptionScore(group);
+            return (
+              <button
+                key={id}
+                aria-pressed={filter === id}
+                onClick={() => filterBy(filter === id ? "" : id)}
+              >
+                <div className="split">
+                  <span className="brand">
+                    <Logo id={id} size={22} />
+                    {names[id]}
+                  </span>
+                  <b>{score == null ? "待评" : score + " 分"}</b>
+                </div>
+                <div className="ratingMeter">
+                  <i style={{ width: (score || 0) + "%" }} />
+                </div>
+                <small>
+                  已评 {count("reviewed")} / 完成 {count("done")}
+                </small>
+              </button>
+            );
+          })}
+        </div>
+        <div className="scoreLegend split">
+          <small>直接采用 100 · 修改后用 50 · 未采用 0 · 未评价不计分</small>
+          {filter && (
+            <button className="link" onClick={() => filterBy("")}>
+              全部平台
+              <X />
+            </button>
+          )}
+        </div>
+        {rows.length ? (
+          <div className="tablewrap">
+            <table className="scoreTable">
+              <thead>
+                <tr>
+                  {[
+                    "模型",
+                    "任务",
+                    "分数",
+                    "已评 / 完成",
+                    "直接采用",
+                    "修改后用",
+                    "未采用",
+                    "人工 / Agent",
+                  ].map((label) => (
+                    <th key={label}>{label}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={JSON.stringify([r.worker, r.model, r.kind])}>
+                    <td>
+                      <span className="brand" title={r.model}>
+                        <Logo id={r.worker} size={18} />
+                        {modelLabel(d, r.worker, r.model)}
+                      </span>
+                    </td>
+                    <td>{kinds[r.kind]}</td>
+                    <td>
+                      <b>{adoptionScore([r]) ?? "待评"}</b>
+                    </td>
+                    <td>
+                      {r.reviewed} / {r.done}
+                    </td>
+                    <td>{r.accepted}</td>
+                    <td>{r.edited}</td>
+                    <td>{r.rejected}</td>
+                    <td>
+                      {r.human} / {r.reviewed - r.human}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="empty">本期暂无已完成任务</div>
+        )}
+      </section>
+      {editor && (
+        <ScoreEditor
+          record={editor}
+          close={() => edit(null)}
+          onSave={(action) => {
+            edit(null);
+            refresh((n) => n + 1);
+            report(
+              action === "delete"
+                ? "交付记录已删除"
+                : action === "retract"
+                  ? "已撤销评分"
+                  : "已保存评分",
+            );
+          }}
+        />
+      )}
+    </>
+  );
+}
 function Analytics({ d }) {
   const [data, set] = useState(null);
   const reviewKey = JSON.stringify(d.jobs.map((j) => j.verdict));
@@ -2311,7 +2738,7 @@ function Connect({ d, report, go }) {
 }
 function App() {
   const [d, setData] = useState(null),
-    [tab, setTab] = useState(0),
+    [tab, setTab] = useState(location.hash === "#scores" ? 7 : 0),
     [modal, show] = useState(null),
     [msg, setMsg] = useState(""),
     [offline, setOffline] = useState(false),
@@ -2346,6 +2773,12 @@ function App() {
     }
   }
   function go(i) {
+    if (i === 7 || location.hash === "#scores")
+      window.history.replaceState(
+        null,
+        "",
+        i === 7 ? "#scores" : location.pathname,
+      );
     setTab(i);
     setMenu(false);
     window.scrollTo(0, 0);
@@ -2472,6 +2905,7 @@ function App() {
           {tab === 4 && <Analytics d={d} />}
           {tab === 5 && <Connect d={d} report={report} go={go} />}
           {tab === 6 && <Costs d={d} save={save} />}
+          {tab === 7 && <Scores d={d} report={report} go={go} />}
         </div>
       </main>
       {modal?.id && <ModelInfo id={modal.id} d={d} close={close} save={save} />}
