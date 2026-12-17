@@ -581,6 +581,19 @@ footer button svg {
 .quickbody .split {
   font-size: 14px;
 }
+.preference {
+  grid-column: 1 / -1;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.preference select {
+  padding: 6px 8px;
+  min-width: 115px;
+  font-size: 13px;
+}
+.preference .brand {
+  margin-left: auto;
+}
 .quickbody .split em {
   font-size: 14px;
 }

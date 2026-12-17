@@ -90,7 +90,7 @@ const modes = {
   daily: "积分优先",
   expiry: "临期优先",
   balance: "余额优先",
-  manual: "手动指定",
+  manual: "逐单指定",
 };
 const descriptions = {
   codex: "Codex Desktop · 本地统计",
@@ -401,6 +401,41 @@ function Circuit({ d, edit, go }) {
     </section>
   );
 }
+function Preference({ config, change, busy }) {
+  const manual = config.mode === "manual",
+    free = config.pricing.budget === "free";
+  return (
+    <label className="split preference">
+      <span>优先执行端</span>
+      <div className="brand">
+        {config.preferred && !manual && !free && (
+          <Logo id={config.preferred} size={18} />
+        )}
+        <select
+          aria-label="优先执行端"
+          value={manual || free ? "paused" : config.preferred || ""}
+          disabled={busy || manual || free}
+          onChange={(e) =>
+            change({ ...config, preferred: e.target.value || null })
+          }
+        >
+          {(manual || free) && (
+            <option value="paused">
+              {manual ? "逐单指定中" : "仅免费生效中"}
+            </option>
+          )}
+          <option value="">不指定</option>
+          {workers.map((id) => (
+            <option key={id} value={id}>
+              {names[id]}
+              {config.enabled[id] ? "" : " · 已关闭"}
+            </option>
+          ))}
+        </select>
+      </div>
+    </label>
+  );
+}
 function Quick({ d, save, go }) {
   const c = d.config;
   return (
@@ -422,8 +457,9 @@ function Quick({ d, save, go }) {
             </button>
           ))}
         </div>
+        <Preference config={c} change={save} busy={d.busy} />
         <div className="split">
-          <span>摘要优先 · {tiers[c.pricing.budget]}</span>
+          <span>摘要预览 · {tiers[c.pricing.budget]}</span>
           <b className="brand">
             {d.auto ? (
               <>
@@ -431,7 +467,7 @@ function Quick({ d, save, go }) {
                 {names[d.auto]}
               </>
             ) : c.mode === "manual" ? (
-              "手动指定"
+              "逐单指定"
             ) : (
               "暂无"
             )}
@@ -1056,7 +1092,10 @@ function Costs({ d, save }) {
               {
                 {
                   free: "限免失效即停止，不切换收费模型",
-                  economy: "限免优先，其次为经济模型",
+                  economy:
+                    d.config.preferred && d.config.mode !== "manual"
+                      ? names[d.config.preferred] + " 优先，不可用时优先限免"
+                      : "限免优先，其次为经济模型",
                   balanced: "综合成本、耗时与采用记录",
                   quality: "优先任务匹配度与采用记录",
                 }[p.budget]
@@ -1328,8 +1367,9 @@ function Rules({ d, save }) {
       <div className="settings">
         <h2>派单限制</h2>
         <div className="split">
-          自动调度
+          调度模式
           <select
+            aria-label="调度模式"
             value={c.mode}
             onChange={(e) => set({ ...c, mode: e.target.value })}
           >
@@ -1340,6 +1380,15 @@ function Rules({ d, save }) {
             ))}
           </select>
         </div>
+        <Preference config={c} change={set} busy={d.busy} />
+        {c.preferred === "grok" &&
+          c.mode !== "manual" &&
+          c.pricing.budget !== "free" &&
+          d.providers.grok.billing === "unlimited" && (
+            <p className="notice warn">
+              Grok 超额计费不限额 · 本地保护线 {c.reserve}% 不等于平台扣费上限
+            </p>
+          )}
         <label className="split">
           额度保护线{" "}
           <span className="brand">
@@ -1759,14 +1808,6 @@ function Composer({ d, close, submitted, report, initial }) {
               确认使用 {names[target]} 一次，可能扣除
               {target === "workbuddy" ? "通用" : ""}积分
             </label>
-          ) : target === "grok" ? (
-            <p className="notice">
-              {current?.name} · 剩余 {d.providers.grok.left?.toFixed(1)}% ·
-              保护线 {d.config.reserve}%
-              {d.providers.grok.billing === "unlimited"
-                ? " · 平台超额计费不限额"
-                : ""}
-            </p>
           ) : null}
         </div>
         <footer>

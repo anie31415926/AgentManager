@@ -164,6 +164,11 @@ impl Hub {
         let prices = &self.config.pricing;
         let tier = job.budget.unwrap_or(prices.budget);
         let auto = job.worker == "auto";
+        let preferred = self
+            .config
+            .preferred
+            .as_deref()
+            .filter(|_| auto && tier != Budget::Free);
         if prices.budget == Budget::Free && tier != Budget::Free {
             return Err("全局仅免费，不能切换收费档".into());
         }
@@ -371,6 +376,26 @@ impl Hub {
                     "Flash 经济候选"
                 };
                 let mut reason = vec![cost.to_owned()];
+                if let Some(target) = preferred {
+                    let name = match target {
+                        "grok" => "Grok",
+                        "workbuddy" => "WorkBuddy",
+                        _ => "豆包",
+                    };
+                    if id == target {
+                        reason.push(format!("首选 {name}"));
+                    } else if occupied.iter().any(|x| x == target) {
+                        reason.push(format!("首选 {name} 已分配给同批任务"));
+                    } else {
+                        reason.push(format!("首选 {name} 不符合本次条件"));
+                    }
+                }
+                if id == "grok" {
+                    reason.push(format!("剩余 {left:.1}% · 保护线 {}%", self.config.reserve));
+                    if p["billing"] == "unlimited" {
+                        reason.push("平台超额计费不限额".into());
+                    }
+                }
                 if let Some((name, score)) = prior {
                     reason.push(format!("{name} {score:.1}（弱参考）"))
                 }
@@ -418,7 +443,13 @@ impl Hub {
                 });
             }
         }
-        choices.sort_by(|a, b| b.score.total_cmp(&a.score));
+        // Preference orders eligible candidates, never bypasses a filter or changes a pinned route.
+        let first = |plan: &Plan| preferred == Some(plan.worker.as_str());
+        choices.sort_by(|a, b| {
+            first(b)
+                .cmp(&first(a))
+                .then_with(|| b.score.total_cmp(&a.score))
+        });
         let mut iter = choices.into_iter();
         let best = iter.next().ok_or(if tier == Budget::Free {
             "仅免费：没有已确认且可用的免费模型，未转为收费"

@@ -70,6 +70,8 @@ struct Config {
     caps: BTreeMap<String, u32>,
     enabled: BTreeMap<String, bool>,
     manual: BTreeMap<String, Estimate>,
+    #[serde(default)]
+    preferred: Option<String>,
     mode: String,
     reserve: u32,
     daily: u32,
@@ -85,6 +87,7 @@ impl Default for Config {
             caps: IDS[1..].iter().map(|id| (id.to_string(), 10)).collect(),
             enabled: IDS[1..].iter().map(|id| (id.to_string(), true)).collect(),
             manual: BTreeMap::new(),
+            preferred: None,
             mode: "daily".into(),
             reserve: 15,
             daily: 20,
@@ -95,6 +98,10 @@ impl Default for Config {
 impl Config {
     fn valid(&self) -> bool {
         self.pricing.valid()
+            && self
+                .preferred
+                .as_deref()
+                .is_none_or(|id| IDS[1..].contains(&id))
             && (10..=80).contains(&self.reserve)
             && IDS[1..].iter().all(|id| {
                 self.models

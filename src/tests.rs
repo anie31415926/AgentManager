@@ -315,6 +315,90 @@ fn team_scores_count_unrated_separately() {
     assert_eq!(h.scores(90).unwrap()["workers"], json!([]));
     assert!(h.scores(0).is_err());
 }
+#[test]
+fn preference_migrates_and_can_be_cleared() {
+    let mut old = json!(Config::default());
+    old.as_object_mut().unwrap().remove("preferred");
+    let original: Config = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(original.preferred, None);
+    let hub = Arc::new(Mutex::new(sample()));
+    let save = |cfg: &Value| api(hub.clone(), "/api/config", &cfg.to_string());
+    old["preferred"] = json!("codex");
+    assert!(save(&old).is_err());
+    old["preferred"] = json!("grok");
+    let state = save(&old).unwrap();
+    assert_eq!(state["auto"], "grok");
+    assert_eq!(state["config"]["preferred"], "grok");
+    assert!(save(&old).is_err());
+    let mut clear = state["config"].clone();
+    clear["preferred"] = Value::Null;
+    assert_eq!(save(&clear).unwrap()["auto"], "doubao");
+}
+#[test]
+fn preferred_worker_respects_pins_free_mode_and_batch_occupancy() {
+    let mut h = sample();
+    h.config.preferred = Some("grok".into());
+    h.config.pricing.free_until = now() + 3000;
+    h.probes["workbuddy"]["models"] = json!([{"id":routing::FREE}]);
+    let mut j = job("auto");
+    for tier in [Budget::Economy, Budget::Balanced, Budget::Quality] {
+        j.budget = Some(tier);
+        let plan = h.plan(&j, true, &[]).unwrap();
+        assert_eq!(plan.worker, "grok");
+        assert!(plan.reason.contains("首选 Grok"));
+    }
+    let next = h.plan(&job("auto"), true, &["grok".into()]).unwrap();
+    assert_eq!(next.worker, "workbuddy");
+    assert!(next.reason.contains("同批任务"));
+    assert_eq!(h.choose(&job("doubao"), true).unwrap(), "doubao");
+    j.budget = Some(Budget::Free);
+    assert_eq!(h.plan(&j, true, &[]).unwrap().model, routing::FREE);
+    h.config.preferred = Some("doubao".into());
+    assert_eq!(h.auto(false), Some("doubao"));
+    h.config.preferred = Some("workbuddy".into());
+    assert_eq!(h.auto(false), Some("workbuddy"));
+    h.config.mode = "manual".into();
+    assert!(h.plan(&j, true, &[]).is_err());
+    assert_eq!(h.choose(&job("doubao"), false).unwrap(), "doubao");
+}
+#[test]
+fn preferred_grok_still_requires_fresh_subscription_and_budget() {
+    let mut h = sample();
+    h.config.preferred = Some("grok".into());
+    h.probes["grok"]["billing"] = json!("unlimited");
+    let ok = h.plan(&job("auto"), true, &[]).unwrap();
+    assert_eq!(ok.worker, "grok");
+    assert!(ok.reason.contains("不限额"));
+    let healthy = h.probes["grok"].clone();
+    for (field, value) in [
+        ("left", json!(15)),
+        ("left", Value::Null),
+        ("cost", json!(1)),
+        ("cost", Value::Null),
+        ("checked", json!(now() - 661)),
+        ("reset", json!(now() - 1)),
+        ("online", json!(false)),
+        ("models", json!([])),
+    ] {
+        h.probes["grok"] = healthy.clone();
+        h.probes["grok"][field] = value;
+        let p = h.plan(&job("auto"), true, &[]).unwrap();
+        assert_ne!(p.worker, "grok");
+        assert!(p.reason.contains("首选 Grok 不符合"));
+        assert!(h.plan(&job("grok"), true, &[]).is_err());
+    }
+    h.probes["grok"] = healthy;
+    h.config.enabled.insert("grok".into(), false);
+    assert_ne!(h.auto(false), Some("grok"));
+    h.config.enabled.insert("grok".into(), true);
+    h.config.caps.insert("grok".into(), 1);
+    h.db.execute(
+        "INSERT INTO jobs(day,worker,state) VALUES(?,'grok','done')",
+        [today()],
+    )
+    .unwrap();
+    assert_ne!(h.auto(false), Some("grok"));
+}
 fn sample() -> Hub {
     let mut h = Hub::open(Connection::open_in_memory().unwrap()).unwrap();
     for id in IDS {
