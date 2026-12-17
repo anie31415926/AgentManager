@@ -393,7 +393,7 @@ fn refresh(hub: Shared) {
                 let h = hub.clone();
                 scope.spawn(move || {
                     let mut v = providers::probe(id);
-                    if id == "grok" && v["online"] != true {
+                    if matches!(id, "grok" | "doubao") && v["online"] != true {
                         thread::sleep(Duration::from_secs(1));
                         v = providers::probe(id);
                     }

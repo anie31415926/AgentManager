@@ -3,8 +3,11 @@ use rusqlite::OptionalExtension;
 use std::{
     io::{self, Read},
     net::{SocketAddr, TcpStream},
-    os::windows::process::CommandExt,
-    process::{Command, Stdio},
+    os::windows::ffi::OsStrExt,
+};
+use windows_sys::Win32::{
+    Foundation::CloseHandle,
+    System::Threading::{CreateProcessW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW},
 };
 
 pub fn identity() -> Value {
@@ -150,16 +153,47 @@ fn http(path: &str, args: Value) -> Result<Value> {
     }
     Ok(data)
 }
+fn launch_service() -> Result<()> {
+    // Inheriting a PowerShell or MCP pipe can keep the caller waiting for EOF
+    // until the long-lived service exits, even with redirected standard IO.
+    let exe: Vec<u16> = env::current_exe()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mut cmd: Vec<u16> = "AI-Hub.exe serve\0".encode_utf16().collect();
+    let start = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut child = PROCESS_INFORMATION::default();
+    // SAFETY: both strings are NUL-terminated, the command buffer is writable,
+    // and we own both handles returned on success.
+    unsafe {
+        if CreateProcessW(
+            exe.as_ptr(),
+            cmd.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NO_WINDOW,
+            std::ptr::null(),
+            std::ptr::null(),
+            &start,
+            &mut child,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+    }
+    Ok(())
+}
 fn ensure() -> Result<()> {
     let addr: SocketAddr = ADDR.parse()?;
     if TcpStream::connect_timeout(&addr, Duration::from_millis(180)).is_err() {
-        Command::new(env::current_exe()?)
-            .arg("serve")
-            .creation_flags(0x08000000)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+        launch_service()?;
     }
     for _ in 0..40 {
         if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
