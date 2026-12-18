@@ -96,6 +96,8 @@ impl Pricing {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
+    pub review: String,
+    pub controller_model: String,
     pub worker: String,
     pub model: String,
     pub label: String,
@@ -114,10 +116,9 @@ pub struct Plan {
     score: f64,
 }
 impl Plan {
-    pub fn preview(&self, review: &str) -> Value {
+    pub fn preview(&self) -> Value {
         let mut v = json!(self);
         v["sent"] = json!(false);
-        v["review"] = json!(review);
         v
     }
 }
@@ -177,6 +178,9 @@ impl Hub {
         }
         if !auto && !IDS[1..].contains(&job.worker.as_str()) {
             return Err("无效执行端".into());
+        }
+        if job.worker == self.controller() {
+            return Err("主控不能向自己派单".into());
         }
         let mut choices = Vec::new();
         let mut last_error = "没有符合当前档位、额度与权限的模型";
@@ -426,6 +430,8 @@ impl Hub {
                     reason.push("价格未知".into())
                 }
                 choices.push(Plan {
+                    review: self.controller().into(),
+                    controller_model: self.config.controller_model.clone(),
                     worker: id.into(),
                     model: model.into(),
                     label: entry["name"].as_str().unwrap_or(model).into(),

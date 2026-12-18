@@ -61,6 +61,7 @@ fn codebuddy_entry() -> Option<PathBuf> {
 }
 pub fn diagnostics() -> Value {
     json!({"grokCli":executable("grok").is_some(),"doubaoCli":executable("doubao").is_some(),
+      "doubaoPath":executable("doubao"),"nodePath":executable("workbuddy"),"codebuddyPath":codebuddy_entry(),
       "node":executable("collector").is_some(),"codebuddyCli":codebuddy_entry().is_some() && executable("workbuddy").is_some(),
       "collector":if env::var_os("AI_HUB_AGENTDISPATCH").is_some() {"AgentDispatch"} else {"embedded"},"system":env::consts::OS})
 }
@@ -129,8 +130,13 @@ fn run(name: &str, args: &[&str], input: &str, secs: u64) -> Result<String> {
             let auth = env::var_os("GROK_AUTH_PATH")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
-                    PathBuf::from(env::var_os("USERPROFILE").unwrap_or_default())
-                        .join(".grok/auth.json")
+                    env::var_os("GROK_HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| {
+                            PathBuf::from(env::var_os("USERPROFILE").unwrap_or_default())
+                                .join(".grok")
+                        })
+                        .join("auth.json")
                 });
             cmd.env("GROK_HOME", &home)
                 .env("GROK_CURSOR_MCPS_ENABLED", "0")
@@ -205,7 +211,7 @@ pub fn default_model(worker: &str) -> &'static str {
         _ => "",
     }
 }
-fn allowed_id(id: &str) -> bool {
+pub(super) fn allowed_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() < 128
         && !id.starts_with('-')
@@ -318,8 +324,7 @@ fn codex() -> Result<Value> {
         }
     }
     files.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut usage = None;
-    let mut quota = None;
+    let mut counters = CodexCounters::default();
     for (_, path) in files.into_iter().take(6) {
         let Ok(mut f) = fs::File::open(path) else {
             continue;
@@ -333,47 +338,62 @@ fn codex() -> Result<Value> {
             let Ok(s) = std::str::from_utf8(line) else {
                 continue;
             };
-            if !s.contains("\"type\":\"token_count\"") {
+            if !s.contains("\"token_count\"") {
                 continue;
             }
             let Ok(v) = serde_json::from_str::<Value>(s) else {
                 continue;
             };
-            let p = &v["payload"];
-            if p["type"] != "token_count" {
-                continue;
-            }
-            if usage.is_none() {
-                let Some(n) = p["info"]["total_token_usage"]["total_tokens"].as_u64() else {
-                    continue;
-                };
-                usage = Some((
-                    n,
-                    p["info"]["total_token_usage"]["cached_input_tokens"].clone(),
-                    v["timestamp"].clone(),
-                ));
-            }
-            if quota.is_none() {
-                quota = binding_quota(&p["rate_limits"]);
-            }
-            if usage.is_some() && quota.is_some() {
-                break;
-            }
-        }
-        if usage.is_some() && quota.is_some() {
-            break;
+            counters.observe(&v);
         }
     }
-    let (n, cached, sample) = usage.ok_or("暂无本地用量快照")?;
-    let mut result = json!({"online":true,"tokens":n,"cached":cached,"sample":sample});
-    if let Some(q) = quota {
-        if let Some(obj) = result.as_object_mut() {
-            for (k, v) in q.as_object().unwrap() {
-                obj.insert(k.clone(), v.clone());
+    counters.snapshot()
+}
+
+#[derive(Default)]
+pub(super) struct CodexCounters {
+    usage: Option<(i64, Value)>,
+    quota: Option<(i64, Value)>,
+}
+
+impl CodexCounters {
+    pub(super) fn observe(&mut self, event: &Value) {
+        let p = &event["payload"];
+        if p["type"] != "token_count" {
+            return;
+        }
+        // File modification order need not match the most recent counter event.
+        let at = event["timestamp"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map_or(0, |t| t.timestamp_micros());
+        let usage = &p["info"]["total_token_usage"];
+        if self.usage.as_ref().is_none_or(|(t, _)| at > *t) && usage["total_tokens"].is_u64() {
+            self.usage = Some((
+                at,
+                json!({"tokens":usage["total_tokens"],"cached":usage["cached_input_tokens"],"sample":event["timestamp"]}),
+            ));
+        }
+        if self.quota.as_ref().is_none_or(|(t, _)| at > *t) {
+            if let Some(mut q) = binding_quota(&p["rate_limits"]) {
+                q["quotaSample"] = event["timestamp"].clone();
+                self.quota = Some((at, q));
             }
         }
     }
-    Ok(result)
+    pub(super) fn snapshot(self) -> Result<Value> {
+        if self.usage.is_none() && self.quota.is_none() {
+            return Err("暂无本地用量快照".into());
+        }
+        let mut result = json!({"online":true});
+        for (_, data) in [self.usage, self.quota].into_iter().flatten() {
+            result
+                .as_object_mut()
+                .unwrap()
+                .extend(data.as_object().unwrap().clone());
+        }
+        Ok(result)
+    }
 }
 
 pub fn probe(id: &str) -> Value {

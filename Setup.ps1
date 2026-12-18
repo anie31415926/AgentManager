@@ -42,72 +42,28 @@ function Install-ProjectRules([string]$Path) {
     'project-rules: ready'
 }
 
-function Find-GrokCli {
-    $cmd = Get-Command grok.cmd,grok.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd) { return $cmd.Source }
-    foreach ($path in @(
-        (Join-Path $env:LOCALAPPDATA 'Programs/GrokCLI/grok.exe'),
-        (Join-Path $env:USERPROFILE '.grok/bin/grok.exe')
-    )) {
-        if ([IO.File]::Exists($path)) { return $path }
-    }
-    $null
-}
-
-function Connect-CodexMcp {
+function Connect-Hub {
     $codex = Get-Command codex.cmd,codex.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (!$codex) { return 'MCP Codex: CLI not detected' }
+    if (!$codex) {
+        if ($Register) { throw 'Install the Codex CLI or use AI-Hub.exe mcp-config.' }
+        return 'MCP: Codex CLI not detected'
+    }
     $info = & $codex.Source mcp get ai-hub --json 2>$null
     if ($LASTEXITCODE -ne 0) {
-        if (!$Register) { return 'MCP Codex: missing or unreadable; check codex mcp list' }
+        if (!$Register) { return 'MCP: missing or unreadable; check codex mcp list' }
         $list = & $codex.Source mcp list --json
-        if ($LASTEXITCODE -ne 0 -or !$list) { throw 'Could not verify Codex MCP registrations.' }
-        if (($list | ConvertFrom-Json).name -contains 'ai-hub') { throw 'Existing Codex ai-hub registration is unreadable.' }
+        if ($LASTEXITCODE -ne 0 -or !$list) { throw 'Could not verify MCP registrations.' }
+        if (($list | ConvertFrom-Json).name -contains 'ai-hub') { throw 'Existing registration is unreadable.' }
         & $codex.Source mcp add ai-hub -- $exe --client codex mcp
-        if ($LASTEXITCODE -ne 0) { throw 'Codex MCP registration failed.' }
-        return 'MCP Codex: registered; restart Codex'
+        if ($LASTEXITCODE -ne 0) { throw 'MCP registration failed.' }
+        return 'MCP: registered; restart Codex'
     }
     $entry = $info | ConvertFrom-Json
     if (!$entry.enabled -or $entry.transport.command -ne $exe -or ($entry.transport.args -join ' ') -notin @('mcp','--client codex mcp')) {
-        if ($Register) { throw 'Another Codex ai-hub registration exists. Review it manually.' }
-        return 'MCP Codex: existing registration differs or is disabled'
+        if ($Register) { throw 'Another ai-hub registration exists. Review it manually.' }
+        return 'MCP: existing registration differs or is disabled'
     }
-    'MCP Codex: ready'
-}
-
-function Connect-GrokMcp {
-    $grok = Find-GrokCli
-    if (!$grok) { return 'MCP Grok: CLI not detected' }
-    $raw = & $grok mcp list --json 2>$null
-    if ($LASTEXITCODE -ne 0 -or !$raw) {
-        if (!$Register) { return 'MCP Grok: missing or unreadable; check grok mcp list' }
-        throw 'Could not verify Grok MCP registrations.'
-    }
-    $servers = @($raw | ConvertFrom-Json)
-    $entry = $servers | Where-Object { $_.name -eq 'ai-hub' } | Select-Object -First 1
-    $expectedArgs = @('--client','grok','mcp') -join ' '
-    $actualArgs = if ($entry -and $entry.args) { @($entry.args) -join ' ' } else { '' }
-    if (!$entry) {
-        if (!$Register) { return 'MCP Grok: not registered; run with -Register or Connect-Grok.cmd' }
-        & $grok mcp add ai-hub -- $exe --client grok mcp
-        if ($LASTEXITCODE -ne 0) { throw 'Grok MCP registration failed.' }
-        return 'MCP Grok: registered; restart Grok'
-    }
-    if (!$entry.enabled -or $entry.command -ne $exe -or $actualArgs -ne $expectedArgs) {
-        if ($Register) { throw 'Another Grok ai-hub registration exists. Review it manually.' }
-        return 'MCP Grok: existing registration differs or is disabled'
-    }
-    'MCP Grok: ready'
-}
-
-function Connect-Hub {
-    $codexMsg = Connect-CodexMcp
-    $grokMsg = Connect-GrokMcp
-    $codexMsg
-    $grokMsg
-    if ($Register -and $codexMsg -like '*CLI not detected*' -and $grokMsg -like '*CLI not detected*') {
-        throw 'Install Codex or Grok CLI, or use AI-Hub.exe mcp-config.'
-    }
+    'MCP: ready'
 }
 
 Push-Location -LiteralPath $PSScriptRoot

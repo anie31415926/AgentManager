@@ -1,6 +1,23 @@
 use super::*;
 use rusqlite::OptionalExtension;
 
+pub(super) fn migrate(db: &Connection) -> Result<()> {
+    // Pre-controller records had no owner. Preserve their IDs, revisions and keys.
+    if !db
+        .prepare("SELECT * FROM codex_work LIMIT 0")?
+        .column_names()
+        .contains(&"controller")
+    {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE codex_work ADD COLUMN controller TEXT NOT NULL DEFAULT 'codex';
+                          ALTER TABLE codex_work ADD COLUMN model TEXT NOT NULL DEFAULT '';",
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Rating {
@@ -36,6 +53,8 @@ pub(super) struct Reflection {
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum Edit {
     Create {
+        #[serde(rename = "policyVersion")]
+        policy_version: u64,
         title: String,
         rating: Rating,
     },
@@ -84,11 +103,22 @@ impl Hub {
         }
         let label = title(&entry.title)?;
         let text = entry.reflection.encode()?;
+        // Legacy Codex keys never contain a colon.
+        let key = if self.controller() == "codex" {
+            entry.key
+        } else {
+            format!(
+                "{}:{}:{}",
+                self.controller(),
+                self.config.controller_model,
+                entry.key
+            )
+        };
         let prior = self
             .db
             .query_row(
                 "SELECT id,title,reflection FROM codex_work WHERE ref=?",
-                [&entry.key],
+                [&key],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -105,17 +135,20 @@ impl Hub {
             return Ok(json!({"id":id,"reused":true}));
         }
         self.db.execute(
-            "INSERT INTO codex_work(ref,day,at,title,reflection) VALUES(?,?,?,?,?)",
-            params![entry.key, today(), now(), label, text],
+            "INSERT INTO codex_work(ref,day,at,title,reflection,controller,model) VALUES(?,?,?,?,?,?,?)",
+            params![key, today(), now(), label, text, self.controller(), self.config.controller_model],
         )?;
         Ok(json!({"id":self.db.last_insert_rowid(),"reused":false}))
     }
 
     pub(super) fn rate(&self, edit: Edit) -> Result<Value> {
         let changed=match edit {
-            Edit::Create{title:label,rating}=>self.db.execute(
-                "INSERT INTO codex_work(day,at,title,rating) VALUES(?,?,?,?)",
-                params![today(),now(),title(&label)?,rating.encode()?])?,
+            Edit::Create{policy_version,title:label,rating}=>{
+                if policy_version != self.config.version {return Err("主控策略已变化，请重新评分".into());}
+                self.db.execute(
+                "INSERT INTO codex_work(day,at,title,rating,controller,model) VALUES(?,?,?,?,?,?)",
+                params![today(),now(),title(&label)?,rating.encode()?,self.controller(),self.config.controller_model])?
+            },
             Edit::Update{id,revision,rating}=>self.db.execute(
                 "UPDATE codex_work SET rating=?,revision=revision+1 WHERE id=? AND revision=?",
                 params![rating.encode()?,id,revision])?,
@@ -132,14 +165,17 @@ impl Hub {
     }
 
     pub(super) fn feedback(&self) -> Result<Value> {
-        let mut stmt=self.db.prepare("SELECT day,title,rating FROM codex_work WHERE rating IS NOT NULL ORDER BY id DESC LIMIT 5")?;
+        let mut stmt=self.db.prepare("SELECT day,title,rating FROM codex_work WHERE controller=? AND model=? AND rating IS NOT NULL ORDER BY id DESC LIMIT 5")?;
         let records = stmt
-            .query_map([], |r| {
-                Ok(
-                    json!({"day":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,
+            .query_map(
+                params![self.controller(), self.config.controller_model],
+                |r| {
+                    Ok(
+                        json!({"day":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,
             "rating":read_rating(r,2)?}),
-                )
-            })?
+                    )
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!({"feedback":records}))
     }
@@ -150,10 +186,11 @@ impl Hub {
         }
         let from = (Local::now().date_naive() - chrono::Duration::days(days - 1)).to_string();
         let mut stmt=self.db.prepare(
-            "SELECT id,at,title,reflection,rating,revision FROM codex_work WHERE day>=? ORDER BY id DESC")?;
+            "SELECT id,at,title,reflection,rating,revision,controller,model FROM codex_work WHERE day>=? ORDER BY id DESC")?;
         let records=stmt.query_map([&from],|r|Ok(json!({
             "id":r.get::<_,i64>(0)?,"at":r.get::<_,i64>(1)?,"title":r.get::<_,String>(2)?,
-            "reflection":read_rating(r,3)?,"rating":read_rating(r,4)?,"revision":r.get::<_,u32>(5)?
+            "reflection":read_rating(r,3)?,"rating":read_rating(r,4)?,"revision":r.get::<_,u32>(5)?,
+            "controller":r.get::<_,String>(6)?,"model":r.get::<_,String>(7)?
         })))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut stmt=self.db.prepare(
             "SELECT j.worker,r.model,j.kind,count(*),count(v.job),

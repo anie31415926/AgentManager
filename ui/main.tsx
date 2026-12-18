@@ -46,7 +46,9 @@ const names = {
 };
 const ids = Object.keys(names),
   workers = ids.slice(1);
-const leadId = (d) => (d.controller === "grok" ? "grok" : "codex");
+const leadId = (d) => d.config.controller;
+const controllers = ["codex", "doubao", "workbuddy"];
+const leadLabel = (id, model) => names[id] + (model ? " · " + model : "");
 const windowName = (minutes) =>
   minutes === 300 ? "5 小时" : minutes === 10080 ? "7 天" : "";
 const nav = [
@@ -271,7 +273,7 @@ function Stat({ id, d, open }) {
       </div>
       <div className="defaultLine">
         {lead
-          ? "方案 · 视觉 · 验收"
+          ? d.config.controllerModel || "方案 · 视觉 · 验收"
           : codex
             ? "本地会话统计"
             : modelLabel(d, id)}
@@ -284,7 +286,11 @@ function Stat({ id, d, open }) {
             <span>%</span>
           </>
         ) : codex ? (
-          digit(p.tokens || 0) || "--"
+          p.tokens == null ? (
+            "--"
+          ) : (
+            digit(p.tokens)
+          )
         ) : (
           <>
             {p.calls}
@@ -315,6 +321,7 @@ function Stat({ id, d, open }) {
 }
 function Circuit({ d, edit, go }) {
   const lead = leadId(d),
+    targets = workers.filter((id) => id !== lead),
     online = !!d.providers[lead]?.online;
   return (
     <section className="panel circuit">
@@ -332,7 +339,7 @@ function Circuit({ d, edit, go }) {
             className="wires"
           >
             <path d="M140 105 H465" className="wire hot" />
-            {workers.map((id, i) => (
+            {targets.map((id, i) => (
               <path
                 key={id}
                 className={
@@ -344,7 +351,7 @@ function Circuit({ d, edit, go }) {
                       : "")
                 }
                 d={
-                  i === 1
+                  targets.length === 3 && i === 1
                     ? "M465 105H875"
                     : "M465 105 H575 Q615 105 615 " +
                       (i === 0 ? 83 : 127) +
@@ -359,13 +366,15 @@ function Circuit({ d, edit, go }) {
               />
             ))}
           </svg>
-          <button className="node lead" onClick={() => edit(lead)}>
+          <button
+            className={"node lead " + lead}
+            title={leadLabel(lead, d.config.controllerModel)}
+            onClick={() => edit(lead)}
+          >
             <Logo id={lead} size={30} />
             <div>
               {names[lead]}
-              <small>
-                {!online ? "未连接" : lead === "grok" ? "主控 · 兜底" : "主控"}
-              </small>
+              <small>{online ? "主控" : "主控 · 离线"}</small>
             </div>
           </button>
           <button className="core" onClick={go} title="编辑调度策略">
@@ -373,7 +382,7 @@ function Circuit({ d, edit, go }) {
             <b>AI Hub</b>
           </button>
           <div className="ends">
-            {workers.map((id) => (
+            {targets.map((id) => (
               <button
                 key={id}
                 className={"node end " + (d.auto === id ? "active" : "")}
@@ -439,9 +448,13 @@ function Preference({ config, change, busy }) {
           )}
           <option value="">不指定</option>
           {workers.map((id) => (
-            <option key={id} value={id}>
+            <option key={id} value={id} disabled={config.controller === id}>
               {names[id]}
-              {config.enabled[id] ? "" : " · 已关闭"}
+              {config.controller === id
+                ? " · 主控暂停"
+                : config.enabled[id]
+                  ? ""
+                  : " · 已关闭"}
             </option>
           ))}
         </select>
@@ -706,6 +719,10 @@ function ModelInfo({ id, d, close, save }) {
         : p.left.toFixed(2) + "%" + (p.manual ? "（手填）" : ""),
     ],
   ];
+  if (id === leadId(d) && c.controllerModel)
+    rows.push(["主控模型", c.controllerModel]);
+  if (id === "codex" && p.quotaSample)
+    rows.push(["额度快照", fmt(new Date(p.quotaSample).getTime() / 1000)]);
   if (id === "codex" && p.windows) {
     for (const key of ["primary", "secondary"]) {
       const w = p.windows[key];
@@ -1122,7 +1139,9 @@ function Costs({ d, save }) {
                 {
                   free: "限免失效即停止，不切换收费模型",
                   economy:
-                    d.config.preferred && d.config.mode !== "manual"
+                    d.config.preferred &&
+                    d.config.preferred !== leadId(d) &&
+                    d.config.mode !== "manual"
                       ? names[d.config.preferred] + " 优先，不可用时优先限免"
                       : "限免优先，其次为经济模型",
                   balanced: "综合成本、耗时与采用记录",
@@ -1333,13 +1352,31 @@ function Costs({ d, save }) {
 }
 function Rules({ d, save }) {
   const [c, set] = useState(d.config),
-    lead = leadId(d);
+    lead = c.controller;
+  const catalog = models(d, lead).filter((m) => m.id !== freeModel);
+  const external = lead !== "codex";
+  const switching =
+    lead !== leadId(d) || c.controllerModel !== d.config.controllerModel;
+  const unavailable =
+    external &&
+    (!d.providers[lead].online ||
+      !catalog.some((m) => m.id === c.controllerModel));
   useEffect(() => set(d.config), [d.config.version]);
   return (
     <form
       className="panel rules"
       onSubmit={(e) => {
         e.preventDefault();
+        if (
+          switching &&
+          external &&
+          !window.confirm(
+            "切换主控至 " +
+              leadLabel(lead, c.controllerModel) +
+              "？新会话可能消耗额外积分，不受派单预算限制。保存不会启动模型或迁移会话。",
+          )
+        )
+          return;
         save(c);
       }}
     >
@@ -1347,11 +1384,76 @@ function Rules({ d, save }) {
         <h2>调用权限</h2>
         <button
           className="primary"
-          disabled={d.busy || JSON.stringify(c) === JSON.stringify(d.config)}
+          disabled={
+            d.busy ||
+            (switching && unavailable) ||
+            JSON.stringify(c) === JSON.stringify(d.config)
+          }
         >
           <Check />
           保存策略
         </button>
+      </div>
+      <div className="leadSettings">
+        <label>
+          主控
+          <select
+            aria-label="主控"
+            value={lead}
+            onChange={(e) =>
+              set({
+                ...c,
+                controller: e.target.value,
+                controllerModel:
+                  e.target.value === leadId(d) ? d.config.controllerModel : "",
+              })
+            }
+          >
+            {controllers.map((id) => (
+              <option key={id} value={id}>
+                {names[id]}
+              </option>
+            ))}
+          </select>
+        </label>
+        {external ? (
+          <label>
+            主控模型
+            <select
+              aria-label="主控模型"
+              value={c.controllerModel}
+              onChange={(e) => set({ ...c, controllerModel: e.target.value })}
+            >
+              <option value="" disabled>
+                {catalog.length ? "请选择模型" : "暂无可用目录"}
+              </option>
+              {c.controllerModel &&
+                unavailable &&
+                !catalog.some((m) => m.id === c.controllerModel) && (
+                  <option value={c.controllerModel} disabled>
+                    {c.controllerModel} · 暂不可用
+                  </option>
+                )}
+              {catalog.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.id}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : (
+          <span className="brand">
+            <Logo id="codex" size={20} />
+            当前会话模型
+          </span>
+        )}
+        <small>
+          {external
+            ? unavailable && c.controllerModel
+              ? "主控目录不可用，Agent 派单暂停。"
+              : "独立会话计费，派单预算不含主控消耗。"
+            : "额度不足时不自动换主控。"}
+        </small>
       </div>
       <div className="tablewrap">
         <table>
@@ -1359,7 +1461,10 @@ function Rules({ d, save }) {
             <tr>
               <th>发起方 / 接收方</th>
               {ids.map((id) => (
-                <th key={id}>{names[id]}</th>
+                <th key={id} aria-label={names[id]} title={names[id]}>
+                  <Logo id={id} size={19} />
+                  <span>{names[id]}</span>
+                </th>
               ))}
             </tr>
           </thead>
@@ -1460,9 +1565,9 @@ function Rules({ d, save }) {
           />
         </div>
         <div className="split">
-          方案、视觉与最终验收
+          方案与最终验收
           <span className="brand">
-            <LockKeyhole size={15} />仅 {names[leadId(d)]}
+            <LockKeyhole size={15} />仅 {names[lead]}
           </span>
         </div>
         <div className="split">
@@ -1754,7 +1859,11 @@ function Composer({ d, close, submitted, report, initial }) {
                 {workers.map((id) => (
                   <option key={id} value={id} disabled={!d.providers[id].ready}>
                     {names[id]}
-                    {!d.providers[id].ready ? " · 不可用" : ""}
+                    {id === leadId(d)
+                      ? " · 主控"
+                      : !d.providers[id].ready
+                        ? " · 不可用"
+                        : ""}
                   </option>
                 ))}
               </select>
@@ -2045,7 +2154,7 @@ function ScoreEditor({ record, onSave, close }) {
     setBusy(true);
     const args = record.id
       ? { id: record.id, revision: record.revision }
-      : { title };
+      : { title, policyVersion: record.policyVersion };
     if (action === "update" || action === "create") args.rating = r;
     try {
       await api("rate", { action, ...args });
@@ -2057,7 +2166,14 @@ function ScoreEditor({ record, onSave, close }) {
   }
   const score = ratingScore(r);
   return (
-    <Modal title={removing ? "删除交付记录" : "给主控评分"} close={close}>
+    <Modal
+      title={
+        removing
+          ? "删除交付记录"
+          : "评分 · " + leadLabel(record.controller, record.model)
+      }
+      close={close}
+    >
       {removing ? (
         <>
           <div className="formbody">
@@ -2213,7 +2329,8 @@ function Scores({ d, report, go }) {
     [editor, edit] = useState(null);
   const [version, refresh] = useState(0),
     [limit, more] = useState(5),
-    [filter, filterBy] = useState("");
+    [filter, filterBy] = useState(""),
+    [selected, selectLead] = useState("");
   useEffect(() => {
     let current = true;
     api("scores", { days })
@@ -2237,15 +2354,32 @@ function Scores({ d, report, go }) {
         <LoaderCircle className="spin" />
       </div>
     );
+  const current = leadLabel(leadId(d), d.config.controllerModel);
+  const owner = (x) => leadLabel(x.controller, x.model);
+  const labels = [...new Set([current, ...data.records.map(owner)])];
+  const active = labels.includes(selected) ? selected : current;
+  const records = data.records.filter((x) => owner(x) === active);
   const rows = data.workers.filter((r) => !filter || filter === r.worker);
   return (
     <>
       <section className="panel scorePanel">
         <div className="sectionTitle">
-          <h2 className="brand">
-            <Logo id={leadId(d)} />
-            {names[leadId(d)]} · 交付评分
-          </h2>
+          <h2 className="brand">交付评分</h2>
+          <select
+            aria-label="评分主控"
+            value={active}
+            onChange={(e) => {
+              selectLead(e.target.value === current ? "" : e.target.value);
+              more(5);
+            }}
+          >
+            {labels.map((l) => (
+              <option key={l} value={l}>
+                {l}
+                {l === current ? "（当前）" : ""}
+              </option>
+            ))}
+          </select>
           <select
             aria-label="评分周期"
             value={days}
@@ -2262,12 +2396,8 @@ function Scores({ d, report, go }) {
           </select>
         </div>
         <div className="ratingGrid">
-          <RatingGroup records={data.records} field="rating" label="你的评分" />
-          <RatingGroup
-            records={data.records}
-            field="reflection"
-            label="主控自评"
-          />
+          <RatingGroup records={records} field="rating" label="你的评分" />
+          <RatingGroup records={records} field="reflection" label="主控自评" />
         </div>
         <div className="scoreLegend">
           <small>单项 5 星 · 三项等权折算为百分制 · 自评独立统计</small>
@@ -2276,16 +2406,25 @@ function Scores({ d, report, go }) {
       <section className="panel scorePanel">
         <div className="sectionTitle">
           <h2>
-            交付复盘 <em>{data.records.length} 项</em>
+            交付复盘 <em>{records.length} 项</em>
           </h2>
-          <button className="primary" onClick={() => edit({})}>
-            <Star size={16} />给主控评分
+          <button
+            className="primary"
+            disabled={active !== current}
+            onClick={() =>
+              edit({
+                controller: leadId(d),
+                model: d.config.controllerModel,
+                policyVersion: d.config.version,
+              })
+            }
+          >
+            <Star size={16} />
+            给主控评分
           </button>
         </div>
-        {data.records.length === 0 && (
-          <div className="empty">本期暂无交付记录</div>
-        )}
-        {data.records.slice(0, limit).map((x) => (
+        {records.length === 0 && <div className="empty">本期暂无交付记录</div>}
+        {records.slice(0, limit).map((x) => (
           <div className="workRow" key={x.id}>
             <div className="workTitle">
               <b>{x.title}</b>
@@ -2313,7 +2452,7 @@ function Scores({ d, report, go }) {
             </button>
           </div>
         ))}
-        {limit < data.records.length && (
+        {limit < records.length && (
           <div className="pager">
             <button className="link" onClick={() => more(limit + 10)}>
               更多记录
@@ -2615,7 +2754,7 @@ function Analytics({ d }) {
 }
 function Connect({ d, report, go }) {
   const [info, setInfo] = useState(null),
-    [client, setClient] = useState("codex"),
+    client = leadId(d),
     [format, setFormat] = useState(0),
     [kind, setKind] = useState("summary"),
     [budget, setBudget] = useState(d.config.pricing.budget),
@@ -2631,30 +2770,75 @@ function Connect({ d, report, go }) {
   }, [kind, client, budget, d.config.version, d.updated]);
   if (!info) return <LoaderCircle className="spin" />;
   if (info.error) return <p className="notice warn">{info.error}</p>;
-  const valid = /^[a-zA-Z0-9_.-]{1,64}$/.test(client);
-  const args = ["--client", client, "mcp"];
-  const exe = "'" + info.exe.replaceAll("'", "''") + "'";
+  const quote = (s) => "'" + s.replaceAll("'", "''") + "'";
+  const exe = quote(info.exe);
+  const args = [
+    "--client",
+    client,
+    ...(client === "codex"
+      ? []
+      : ["--controller-model", d.config.controllerModel]),
+    "mcp",
+  ];
+  const mcp = { mcpServers: { "ai-hub": { command: info.exe, args } } };
+  const model = quote(d.config.controllerModel);
+  const cli =
+    exe +
+    " --client " +
+    client +
+    (client === "codex" ? "" : " --controller-model " + model);
+  const missing =
+    client === "doubao"
+      ? !info.system.doubaoPath
+      : client === "workbuddy" &&
+        (!info.system.nodePath || !info.system.codebuddyPath);
+  const unavailable =
+    client !== "codex" &&
+    (!d.providers[client].online ||
+      !models(d, client).some((m) => m.id === d.config.controllerModel));
+  const launch =
+    missing || unavailable
+      ? null
+      : client === "codex"
+        ? "codex mcp add ai-hub -- " + cli + " mcp"
+        : client === "doubao"
+          ? "# AI Hub: & " +
+            cli +
+            " status\n& " +
+            quote(info.system.doubaoPath) +
+            " --model " +
+            model +
+            " --permission-mode ask_always"
+          : [
+              "$cfg = [IO.Path]::GetTempFileName()",
+              "try {",
+              "  [IO.File]::WriteAllText($cfg, " +
+                quote(JSON.stringify(mcp)) +
+                ")",
+              "  & " +
+                quote(info.system.nodePath) +
+                " " +
+                quote(info.system.codebuddyPath) +
+                " --model " +
+                model +
+                " --strict-mcp-config --mcp-config $cfg",
+              "} finally { Remove-Item -LiteralPath $cfg }",
+            ].join("\n");
   const snippet = [
-    JSON.stringify(
-      { mcpServers: { "ai-hub": { command: info.exe, args } } },
-      null,
-      2,
-    ),
-    "codex mcp add ai-hub -- " + exe + " --client '" + client + "' mcp",
-    "grok mcp add ai-hub -- " + exe + " --client '" + client + "' mcp",
-    "'" +
-      JSON.stringify({ kind, budget }) +
-      "' | & " +
-      exe +
-      " --client '" +
-      client +
-      "' preview",
+    launch,
+    JSON.stringify(mcp, null, 2),
+    quote(JSON.stringify({ kind, budget })) + " | & " + cli + " preview",
   ][format];
   const check = async () => {
     setPending(true);
     try {
       setPreview(
-        await api("agent", { client, op: "preview", args: { kind, budget } }),
+        await api("agent", {
+          client,
+          clientModel: d.config.controllerModel,
+          op: "preview",
+          args: { kind, budget },
+        }),
       );
     } catch (e) {
       setPreview({ error: e.message });
@@ -2672,40 +2856,41 @@ function Connect({ d, report, go }) {
             本机 · v{info.version}
           </span>
         </div>
-        <p className="notice">
-          当前主控：{names[leadId(d)]}
-          {leadId(d) === "grok"
-            ? "（Codex 离线或剩余不高于保护线）"
-            : "（Codex 在线且未到保护线）"}
-          。两者可同时注册。
-        </p>
-        <label>
-          客户端标识
-          <input
-            value={client}
-            maxLength={64}
-            disabled={pending}
-            onChange={(e) => setClient(e.target.value)}
-          />
-        </label>
-        <div className="modes">
-          {["MCP JSON", "Codex CLI", "Grok CLI", "PowerShell"].map(
-            (label, i) => (
-              <button
-                key={label}
-                className={format === i ? "picked" : ""}
-                onClick={() => {
-                  setFormat(i);
-                  if (i === 1) setClient("codex");
-                  if (i === 2) setClient("grok");
-                }}
-              >
-                {label}
-              </button>
-            ),
-          )}
+        <div className="brand sessionName">
+          <Logo id={client} />
+          {leadLabel(client, d.config.controllerModel)}
         </div>
-        {valid ? (
+        <p className="notice">
+          {client === "codex"
+            ? "Codex 主控 · 本机注册"
+            : client === "doubao"
+              ? "豆包独立会话 · 通过 CLI 接入，不自动接续对话"
+              : "WorkBuddy 独立会话 · 仅加载本次 MCP 配置"}
+        </p>
+        <div className="modes">
+          {[
+            client === "codex" ? "注册 MCP" : "启动命令",
+            "MCP JSON",
+            "预览命令",
+          ].map((label, i) => (
+            <button
+              key={label}
+              className={format === i ? "picked" : ""}
+              onClick={() => {
+                setFormat(i);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {!snippet ? (
+          <p className="notice warn">
+            {missing
+              ? "未找到本机主控 CLI，请检查安装路径。"
+              : "主控模型目录不可用，请刷新或手动切换主控。"}
+          </p>
+        ) : (
           <div className="snippet">
             <Button
               icon={Copy}
@@ -2721,10 +2906,6 @@ function Connect({ d, report, go }) {
             />
             <pre>{snippet}</pre>
           </div>
-        ) : (
-          <p className="notice warn">
-            标识限 1 至 64 个英文字母、数字、点、下划线或连字符。
-          </p>
         )}
       </section>
       <section className="panel agentPane">
@@ -2780,7 +2961,7 @@ function Connect({ d, report, go }) {
         />
         <button
           className="primary"
-          disabled={pending || !valid || !d.config.mcp || d.syncing || d.busy}
+          disabled={pending || !d.config.mcp || d.syncing || d.busy}
           onClick={check}
         >
           <Workflow />

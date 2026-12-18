@@ -29,9 +29,7 @@ pub fn initialize(h: &mut Hub) -> Result<()> {
         let path = env::current_exe()?.with_file_name("policy.json");
         if path.is_file() {
             let mut cfg: Config = serde_json::from_slice(&fs::read(path)?)?;
-            cfg.manual.clear();
-            cfg.pricing.portable();
-            cfg.version = 0;
+            cfg.portable();
             if !cfg.valid() {
                 return Err("迁移策略格式不正确".into());
             }
@@ -60,12 +58,18 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
         .filter(|x| valid_name(x))
         .ok_or("无效的客户端名称")?;
     let origin = format!("Agent:{client}");
+    let model = req["clientModel"].as_str().unwrap_or_default();
     let args = req["args"].clone();
     match req["op"].as_str().unwrap_or_default() {
-        "reflect" if matches!(client, "codex" | "grok") => {
-            hub.lock().unwrap().reflect(serde_json::from_value(args)?)
+        "reflect" | "feedback" => {
+            let h = hub.lock().unwrap();
+            h.check_controller(client, model)?;
+            if req["op"] == "feedback" {
+                h.feedback()
+            } else {
+                h.reflect(serde_json::from_value(args)?)
+            }
         }
-        "feedback" if matches!(client, "codex" | "grok") => hub.lock().unwrap().feedback(),
         "status" | "doctor" => {
             let h = hub.lock().unwrap();
             let mut v = h.state()?;
@@ -78,6 +82,12 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
                 }
             }
             v["client"] = json!(client);
+            v["clientModel"] = json!(model);
+            v["canDelegate"] = json!(
+                h.config.mcp
+                    && h.check_controller(client, model).is_ok()
+                    && h.check_catalog(&h.config).is_ok()
+            );
             v["version"] = json!(VERSION);
             if req["op"] == "doctor" {
                 v["installation"] = connection()
@@ -142,7 +152,7 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
                 let job: Job = serde_json::from_value(args)?;
                 items.push((job, request));
             }
-            let mut result = submit(hub, items, &origin, preview)?;
+            let mut result = submit(hub, items, &origin, model, preview)?;
             if batch {
                 Ok(json!({"tasks":result}))
             } else {
@@ -227,9 +237,14 @@ fn ensure() -> Result<()> {
     }
     Err("本地服务未启动，请检查 policy.json 或手动运行 AI-Hub.exe serve".into())
 }
-pub fn invoke(client: &str, op: &str, args: Value) -> Result<Value> {
+pub fn invoke(client: &str, model: &str, op: &str, args: Value) -> Result<Value> {
     ensure()?;
-    let call = |op: &str, a: Value| http("agent", json!({"client":client,"op":op,"args":a}));
+    let call = |op: &str, a: Value| {
+        http(
+            "agent",
+            json!({"client":client,"clientModel":model,"op":op,"args":a}),
+        )
+    };
     if matches!(
         op,
         "dispatch" | "preview" | "models" | "batch" | "batch-preview"
@@ -256,27 +271,33 @@ pub fn invoke(client: &str, op: &str, args: Value) -> Result<Value> {
     Ok(v)
 }
 fn usage() {
-    println!("Controllers (codex|grok): reflect (UTF-8 JSON on stdin) | feedback (latest human ratings)");
+    println!(
+        "Active controller: codex, or doubao/workbuddy with --client NAME --controller-model ID before COMMAND.\n  reflect (UTF-8 JSON on stdin) | feedback (latest human ratings)"
+    );
     println!("Batch: batch-preview | batch   Read up to three tasks as UTF-8 JSON on stdin");
     println!("Review: AI-Hub.exe [--client NAME] review ID accepted|edited|rejected|unrated");
     println!("AI Hub {VERSION} (Windows x64)\nAI-Hub.exe [--client NAME] COMMAND\n  doctor | status | models WORKER | jobs | result ID [WAIT_SECONDS]\n  preview | dispatch        Read one UTF-8 JSON task on stdin\n  batch-preview | batch     Read UTF-8 JSON with tasks array on stdin\n  review ID VERDICT\n  mcp                       Start stdio MCP\n  mcp-config                Print MCP configuration for this location\n  export-policy             Print portable policy without manual balances\n  serve                     Run the dashboard on http://{ADDR}");
 }
-fn action(client: &str, op: &str, rest: &[String]) -> Result<Value> {
+fn action(client: &str, model: &str, op: &str, rest: &[String]) -> Result<Value> {
     if !valid_name(client) {
         return Err("无效客户端名称".into());
     }
     let args = match op {
         "mcp-config" => {
+            let mut args = vec!["--client", client];
+            if !model.is_empty() {
+                args.extend(["--controller-model", model]);
+            }
+            args.push("mcp");
             return Ok(
-                json!({"mcpServers":{"ai-hub":{"command":env::current_exe()?,"args":["--client",client,"mcp"]}}}),
-            )
+                json!({"mcpServers":{"ai-hub":{"command":env::current_exe()?,"args":args}}}),
+            );
         }
         "export-policy" => {
-            let mut policy: Config =
-                serde_json::from_value(invoke(client, "status", json!({}))?["config"].clone())?;
-            policy.version = 0;
-            policy.manual.clear();
-            policy.pricing.portable();
+            let mut policy: Config = serde_json::from_value(
+                invoke(client, model, "status", json!({}))?["config"].clone(),
+            )?;
+            policy.portable();
             return Ok(json!(policy));
         }
         "doctor" | "status" | "jobs" | "feedback" => json!({}),
@@ -297,7 +318,7 @@ fn action(client: &str, op: &str, rest: &[String]) -> Result<Value> {
         }
         _ => return Err("未知命令，使用 --help 查看".into()),
     };
-    invoke(client, op, args)
+    invoke(client, model, op, args)
 }
 pub fn cli() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -306,14 +327,25 @@ pub fn cli() -> Result<()> {
     } else {
         ("codex", &args[..])
     };
+    let (model, cmd) = if cmd.first().is_some_and(|s| s == "--controller-model") {
+        (
+            cmd.get(1)
+                .filter(|s| providers::allowed_id(s))
+                .ok_or("需要有效的主控模型 ID")?
+                .as_str(),
+            &cmd[2..],
+        )
+    } else {
+        ("", cmd)
+    };
     let op = cmd.first().map(String::as_str).unwrap_or("help");
     match op {
-        "mcp" if valid_name(client) => mcp::serve(client),
+        "mcp" if valid_name(client) => mcp::serve(client, model),
         "--help" | "help" | "-h" => {
             usage();
             Ok(())
         }
-        _ => match action(client, op, &cmd[1..]) {
+        _ => match action(client, model, op, &cmd[1..]) {
             Ok(v) => {
                 println!("{v}");
                 Ok(())

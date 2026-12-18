@@ -59,6 +59,10 @@ struct Estimate {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default = "default_controller")]
+    controller: String,
+    #[serde(default, rename = "controllerModel")]
+    controller_model: String,
     #[serde(default)]
     pricing: Pricing,
     #[serde(default = "defaults")]
@@ -77,9 +81,14 @@ struct Config {
     daily: u32,
     mcp: bool,
 }
+fn default_controller() -> String {
+    "codex".into()
+}
 impl Default for Config {
     fn default() -> Self {
         Self {
+            controller: default_controller(),
+            controller_model: String::new(),
             pricing: Pricing::default(),
             version: 0,
             models: defaults(),
@@ -96,8 +105,24 @@ impl Default for Config {
     }
 }
 impl Config {
+    fn portable(&mut self) {
+        self.version = 0;
+        self.manual.clear();
+        self.pricing.portable();
+        self.controller = default_controller();
+        self.controller_model.clear();
+    }
     fn valid(&self) -> bool {
-        self.pricing.valid()
+        let valid_controller = match self.controller.as_str() {
+            "codex" => self.controller_model.is_empty(),
+            "doubao" | "workbuddy" => {
+                providers::allowed_id(&self.controller_model)
+                    && self.controller_model != routing::FREE
+            }
+            _ => false,
+        };
+        valid_controller
+            && self.pricing.valid()
             && self
                 .preferred
                 .as_deref()
@@ -169,6 +194,7 @@ impl Hub {
         CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY,day TEXT,time INTEGER,origin TEXT,worker TEXT,kind TEXT,size INTEGER,state TEXT,result TEXT,elapsed INTEGER,tokens INTEGER);
         CREATE INDEX IF NOT EXISTS jobs_day_worker ON jobs(day,worker);
         UPDATE jobs SET state='failed',result='服务中断，未自动重试' WHERE state='running'")?;
+        scores::migrate(&db)?;
         let config = match db.query_row("SELECT data FROM settings WHERE id=1", [], |r| {
             r.get::<_, String>(0)
         }) {
@@ -306,7 +332,8 @@ impl Hub {
     }
     fn eligible(&self, id: &str, manual_confirmation: bool) -> bool {
         let v = self.info(id);
-        if !IDS[1..].contains(&id)
+        if id == self.controller()
+            || !IDS[1..].contains(&id)
             || self.config.enabled.get(id) != Some(&true)
             || v["online"] != true
             || now() - v["checked"].as_i64().unwrap_or(0) > 660
@@ -356,20 +383,33 @@ impl Hub {
             item["name"].as_str().unwrap_or(requested).to_owned(),
         ))
     }
-    fn seat_open(v: &Value, reserve: f64) -> bool {
-        v["online"] == true && v["left"].as_f64().is_none_or(|n| n > reserve)
+    fn controller(&self) -> &str {
+        &self.config.controller
     }
-    // Prefer Codex while it is online and not known to be under the reserve line.
-    // Unknown Codex quota stays with Codex. Grok is the controller only as fallback.
-    fn controller(&self) -> &'static str {
-        let reserve = self.config.reserve as f64;
-        if Self::seat_open(&self.info("codex"), reserve) {
-            "codex"
-        } else if self.info("grok")["online"] == true {
-            "grok"
-        } else {
-            "codex"
+    fn check_controller(&self, client: &str, model: &str) -> Result<()> {
+        if client != self.controller() {
+            return Err(format!("当前主控为 {}，该客户端不能发起此操作", self.controller()).into());
         }
+        if model != self.config.controller_model {
+            return Err("主控模型不一致，请核对会话与 Agent 接入配置".into());
+        }
+        Ok(())
+    }
+    fn check_catalog(&self, cfg: &Config) -> Result<()> {
+        // Codex counters are optional telemetry, not a login probe.
+        if cfg.controller == "codex" {
+            return Ok(());
+        }
+        let p = &self.probes[&cfg.controller];
+        if p["online"] != true
+            || now() - p["checked"].as_i64().unwrap_or_default() > 660
+            || !p["models"]
+                .as_array()
+                .is_some_and(|ms| ms.iter().any(|m| m["id"] == cfg.controller_model))
+        {
+            return Err("主控模型目录不可用，请刷新或手动切换主控".into());
+        }
+        Ok(())
     }
     fn auto(&self, engineering: bool) -> Option<&'static str> {
         let job = Job {
@@ -479,6 +519,7 @@ fn dispatch(hub: Shared, job: Job, origin: &str, request_id: Option<&str>) -> Re
         hub,
         vec![(job, request_id.map(str::to_owned))],
         origin,
+        "",
         false,
     )?;
     Ok(jobs.remove(0))
@@ -489,6 +530,7 @@ fn submit(
     hub: Shared,
     items: Vec<(Job, Option<String>)>,
     origin: &str,
+    controller_model: &str,
     preview: bool,
 ) -> Result<Vec<Value>> {
     let mut h = hub.lock().unwrap();
@@ -512,6 +554,10 @@ fn submit(
             return Ok(existing);
         }
         return Err("批次包含历史任务，未提交新任务".into());
+    }
+    if let Some(client) = origin.strip_prefix("Agent:") {
+        h.check_controller(client, controller_model)?;
+        h.check_catalog(&h.config)?;
     }
     if h.count()? + items.len() as u32 > h.config.daily {
         return Err("超过今日派单上限".into());
@@ -554,8 +600,7 @@ fn submit(
     }
     let plans: Vec<_> = plans.into_iter().flatten().collect();
     if preview {
-        let review = origin.strip_prefix("Agent:").unwrap_or(origin);
-        return Ok(plans.iter().map(|p| p.preview(review)).collect());
+        return Ok(plans.iter().map(|p| p.preview()).collect());
     }
     let mut replies = vec![];
     let mut work = vec![];
@@ -739,7 +784,7 @@ fn api(hub: Shared, path: &str, body: &str) -> Result<Value> {
             let job: Job = serde_json::from_str(body)?;
             let h = hub.lock().unwrap();
             h.check(&job, false)?;
-            Ok(h.plan(&job, false, &[])?.preview("Web"))
+            Ok(h.plan(&job, false, &[])?.preview())
         }
         "/api/refresh" => {
             refresh(hub);
@@ -753,6 +798,11 @@ fn api(hub: Shared, path: &str, body: &str) -> Result<Value> {
             let mut h = hub.lock().unwrap();
             if h.config.version != cfg.version {
                 return Err("策略已更新，请刷新页面后重试".into());
+            }
+            if cfg.controller != h.config.controller
+                || cfg.controller_model != h.config.controller_model
+            {
+                h.check_catalog(&cfg)?;
             }
             if cfg.pricing.free_until != 0
                 && cfg.pricing.free_until != h.config.pricing.free_until

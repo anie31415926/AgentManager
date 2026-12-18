@@ -42,7 +42,7 @@ fn concurrent_batch_invalidates_surprise_charge_and_deduplicates() {
     h.probes["doubao"] = offline::probe("doubao");
     let hub = Arc::new(Mutex::new(h));
     let submit = || {
-        agent::route(hub.clone(),json!({"op":"batch","client":"offline","args":{"tasks":[
+        agent::route(hub.clone(),json!({"op":"batch","client":"codex","args":{"tasks":[
         {"kind":"proof","worker":"doubao","model":providers::default_model("doubao"),"budget":"economy","source":"parallel fixture","request_id":"a","policyVersion":0},
         {"kind":"proof","worker":"workbuddy","model":routing::FREE,"budget":"free","source":"parallel fixture","request_id":"b","policyVersion":0}
     ]}})).unwrap()
@@ -211,7 +211,7 @@ fn batch_preview_pins_and_atomic_rejection() {
     let call = |op: &str, tasks: Value| {
         agent::route(
             hub.clone(),
-            json!({"client":"check","op":op,"args":{"tasks":tasks}}),
+            json!({"client":"codex","op":op,"args":{"tasks":tasks}}),
         )
     };
     let tasks = json!([{"kind":"summary"},{"kind":"proof","worker":"doubao"},{"kind":"extract"}]);
@@ -251,10 +251,7 @@ fn codex_feedback_is_independent_and_revision_checked() {
         ask("codex", "reflect", entry.clone()).unwrap()["reused"],
         false
     );
-    assert_eq!(
-        ask("grok", "reflect", entry.clone()).unwrap()["reused"],
-        true
-    );
+    assert!(ask("grok", "reflect", entry.clone()).is_err());
     assert_eq!(
         ask("codex", "reflect", entry.clone()).unwrap()["reused"],
         true
@@ -281,15 +278,12 @@ fn codex_feedback_is_independent_and_revision_checked() {
         2
     );
     assert!(ask("other", "feedback", json!({})).is_err());
-    assert_eq!(
-        ask("grok", "feedback", json!({})).unwrap()["feedback"][0]["rating"]["fit"],
-        2
-    );
+    assert!(ask("grok", "feedback", json!({})).is_err());
     rate(json!({"action":"retract","id":1,"revision":1})).unwrap();
     assert!(data()["records"][0]["rating"].is_null());
     rate(json!({"action":"delete","id":1,"revision":2})).unwrap();
     assert_eq!(data()["records"], json!([]));
-    rate(json!({"action":"create","title":"Standalone","rating":r})).unwrap();
+    rate(json!({"action":"create","policyVersion":0,"title":"Standalone","rating":r})).unwrap();
     assert!(data()["records"][0]["reflection"].is_null());
     assert_eq!(hub.lock().unwrap().count().unwrap(), 0);
 }
@@ -603,37 +597,178 @@ fn codex_five_hour_window_binds_before_weekly() {
         "primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": now() - 10},
         "secondary": {"used_percent": 36.0, "window_minutes": 10080, "resets_at": now() + 86400}
     });
-    assert_eq!(providers::binding_quota(&expired).unwrap()["windowMinutes"], 10080);
+    assert_eq!(
+        providers::binding_quota(&expired).unwrap()["windowMinutes"],
+        10080
+    );
     assert!(providers::binding_quota(&json!({"primary": null, "secondary": null})).is_none());
 }
 #[test]
-fn controller_follows_codex_quota_then_grok() {
-    let mut h = sample();
-    assert_eq!(h.controller(), "codex");
-    h.probes["codex"]["left"] = json!(h.config.reserve as f64);
-    assert_eq!(h.controller(), "grok");
-    h.probes["codex"]["online"] = json!(false);
-    h.probes["grok"]["online"] = json!(false);
-    assert_eq!(h.controller(), "codex");
-    h.probes["grok"]["online"] = json!(true);
-    assert_eq!(h.controller(), "grok");
-    h.probes["codex"]["online"] = json!(true);
-    h.probes["codex"]["left"] = Value::Null;
-    assert_eq!(h.controller(), "codex");
-}
-#[test]
-fn grok_controller_preview_and_worker_home() {
-    let hub = Arc::new(Mutex::new(sample()));
-    let ask = |op: &str, args: Value| {
-        agent::route(hub.clone(), json!({"op":op,"client":"grok","args":args}))
+fn quota_only_event_survives_older_token_samples() {
+    let mut counters = providers::CodexCounters::default();
+    let event = |time: &str, used: u32, info: Value| {
+        json!({"timestamp":time,"payload":{"type":"token_count","info":info,
+        "rate_limits":{"primary":{"used_percent":used,"resets_at":now()+600}}}})
     };
-    let v = ask("preview", json!({"kind":"summary","worker":"doubao"})).unwrap();
-    assert_eq!(v["sent"], false);
-    assert_eq!(v["review"], "grok");
-    assert_eq!(v["worker"], "doubao");
-    let self_route = ask("preview", json!({"kind":"proof","worker":"grok"})).unwrap();
-    assert_eq!(self_route["worker"], "grok");
-    assert_eq!(self_route["review"], "grok");
+    let latest = event("2026-12-01T11:00:00Z", 100, Value::Null);
+    counters.observe(&latest);
+    assert_eq!(counters.snapshot().unwrap()["left"], 0.);
+    let mut counters = providers::CodexCounters::default();
+    counters.observe(&latest);
+    counters.observe(&event(
+        "2026-12-01T10:00:00Z",
+        20,
+        json!({"total_token_usage":{"total_tokens":123}}),
+    ));
+    let q = counters.snapshot().unwrap();
+    assert_eq!(q["tokens"], 123);
+    assert_eq!(q["left"], 0.);
+    assert_ne!(q["sample"], q["quotaSample"]);
+}
+
+#[test]
+fn only_explicit_controller_can_delegate_and_never_to_itself() {
+    let mut h = sample();
+    h.probes["codex"]["left"] = json!(0);
+    h.probes["grok"]["left"] = json!(0);
+    assert_eq!(h.controller(), "codex");
+    h.probes["codex"]["online"] = json!(false);
+    h.probes["grok"]["left"] = json!(70);
+    assert_eq!(h.controller(), "codex");
+    let hub = Arc::new(Mutex::new(h));
+    let ask = |client: &str, op: &str, args: Value| {
+        let model = if client == "workbuddy" {
+            providers::default_model(client)
+        } else {
+            ""
+        };
+        agent::route(
+            hub.clone(),
+            json!({"client":client,"clientModel":model,"op":op,"args":args}),
+        )
+    };
+    let save = |cfg: &Config| {
+        api(
+            hub.clone(),
+            "/api/config",
+            &serde_json::to_string(cfg).unwrap(),
+        )
+    };
+    let mut c = Config {
+        controller: "grok".into(),
+        ..Config::default()
+    };
+    assert!(save(&c).is_err());
+    c.controller = "workbuddy".into();
+    c.controller_model = "missing".into();
+    assert!(save(&c).is_err());
+    c.controller_model = providers::default_model("workbuddy").into();
+    c.preferred = Some(c.controller.clone());
+    let state = save(&c).unwrap();
+    assert_eq!(state["providers"]["workbuddy"]["ready"], false);
+    assert_eq!(
+        ask("workbuddy", "status", json!({})).unwrap()["canDelegate"],
+        true
+    );
+    for op in ["feedback", "preview"] {
+        assert!(agent::route(
+            hub.clone(),
+            json!({"client":"workbuddy","clientModel":"previous","op":op,"args":{"kind":"summary"}})
+        )
+        .is_err());
+    }
+    let task = json!({"worker":"workbuddy","kind":"summary","source":"fixture"});
+    assert!(ask("workbuddy", "preview", task.clone()).is_err());
+    assert!(api(hub.clone(), "/api/preview", &task.to_string()).is_err());
+    assert!(ask(
+        "workbuddy",
+        "batch-preview",
+        json!({"tasks":[{"kind":"proof"},task]})
+    )
+    .is_err());
+    let auto = json!({"worker":"auto","kind":"summary","source":"fixture"});
+    let v = ask("workbuddy", "preview", auto.clone()).unwrap();
+    assert_ne!(v["worker"], "workbuddy");
+    assert_eq!(v["review"], "workbuddy");
+    assert_eq!(
+        api(hub.clone(), "/api/preview", &auto.to_string()).unwrap()["controllerModel"],
+        c.controller_model
+    );
+    for id in ["codex", "grok", "other"] {
+        assert!(ask(id, "preview", auto.clone()).is_err());
+        let pinned = json!({"kind":"summary","source":"fixture","worker":v["worker"],"budget":v["budget"],"policyVersion":1,"model":v["model"],"request_id":"new"});
+        assert!(ask(id, "dispatch", pinned).is_err());
+    }
+    assert_eq!(hub.lock().unwrap().count().unwrap(), 0);
+    assert!(save(&c).is_err());
+    hub.lock().unwrap().probes["workbuddy"]["online"] = json!(false);
+    assert_eq!(
+        ask("workbuddy", "status", json!({})).unwrap()["canDelegate"],
+        false
+    );
+    assert!(ask("workbuddy", "preview", auto).is_err());
+    c.version = 1;
+    c.controller = "doubao".into();
+    c.controller_model = providers::default_model("doubao").into();
+    let restored = save(&c).unwrap();
+    assert_eq!(restored["controller"], "doubao");
+    let preview=agent::route(hub.clone(),json!({"client":"doubao","clientModel":c.controller_model,"op":"preview","args":{"kind":"summary"}})).unwrap();
+    assert_eq!(preview["review"], "doubao");
+    assert_ne!(preview["worker"], "doubao");
+    c.portable();
+    assert_eq!(c.controller, "codex");
+    assert_eq!(c.controller_model, "");
+    assert_eq!(c.preferred.as_deref(), Some("workbuddy"));
+}
+
+#[test]
+fn legacy_scores_and_settings_keep_their_owner() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE codex_work(id INTEGER PRIMARY KEY AUTOINCREMENT,ref TEXT UNIQUE,day TEXT,at INTEGER,title TEXT,reflection TEXT,rating TEXT,revision INTEGER DEFAULT 0);
+        CREATE TABLE settings(id INTEGER PRIMARY KEY,data TEXT);").unwrap();
+    let mut old = json!(Config::default());
+    for k in ["controller", "controllerModel"] {
+        old.as_object_mut().unwrap().remove(k);
+    }
+    db.execute("INSERT INTO settings VALUES(1,?)", [old.to_string()])
+        .unwrap();
+    let r = json!({"quality":4,"fit":5,"efficiency":3,"note":"example"});
+    db.execute(
+        "INSERT INTO codex_work(ref,day,at,title,rating) VALUES('same',?,1,'Legacy',?)",
+        params![today(), r.to_string()],
+    )
+    .unwrap();
+    let mut h = Hub::open(db).unwrap();
+    assert_eq!(h.controller(), "codex");
+    assert_eq!(h.feedback().unwrap()["feedback"][0]["title"], "Legacy");
+    h.config.controller = "doubao".into();
+    let entry =
+        || serde_json::from_value(json!({"key":"same","title":"New","reflection":r})).unwrap();
+    for m in ["model1", "model2"] {
+        h.config.controller_model = m.into();
+        assert_eq!(h.feedback().unwrap()["feedback"], json!([]));
+        assert_eq!(h.reflect(entry()).unwrap()["reused"], false);
+        assert_eq!(h.reflect(entry()).unwrap()["reused"], true);
+        let rate = |version| {
+            h.rate(
+                serde_json::from_value(
+                    json!({"action":"create","title":"Human","rating":r,"policyVersion":version}),
+                )
+                .unwrap(),
+            )
+        };
+        assert!(rate(1).is_err());
+        rate(0).unwrap();
+    }
+    let scores = h.scores(30).unwrap();
+    assert_eq!(scores["records"][0]["model"], "model2");
+    assert_eq!(scores["records"][3]["model"], "model1");
+    assert_eq!(scores["records"][4]["controller"], "codex");
+    Hub::open(h.db).unwrap();
+}
+
+#[test]
+fn grok_worker_home() {
     let dir = env::temp_dir().join(format!(
         "AIHub-test-grok-home-{}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap()
@@ -671,7 +806,7 @@ fn agent_recovery_and_separation() {
     assert!(ask("beta", "result", json!({"id":17})).is_err());
     assert!(ask("beta", "review", json!({"id":17,"verdict":"accepted"})).is_err());
     assert!(ask("alpha", "review", json!({"id":17,"verdict":"done"})).is_err());
-    let preview = || ask("alpha", "preview", json!({"worker":"grok","kind":"proof"})).unwrap();
+    let preview = || ask("codex", "preview", json!({"worker":"grok","kind":"proof"})).unwrap();
     assert!(preview()["reviews30d"].is_null());
     for value in ["accepted", "edited", "edited"] {
         ask("alpha", "review", json!({"id":17,"verdict":value})).unwrap();
@@ -681,7 +816,7 @@ fn agent_recovery_and_separation() {
     assert_eq!(counts["edited"], 1);
     assert_eq!(counts["accepted"], 0);
     assert!(ask(
-        "alpha",
+        "codex",
         "preview",
         json!({"worker":"grok","kind":"summary"})
     )

@@ -472,6 +472,10 @@ footer button svg {
 .lead small {
   font-size: 12px;
 }
+.lead.workbuddy {
+  gap: 5px;
+  font-size: 13px;
+}
 .core {
   left: 46.5%;
   transform: translate(-50%, -50%);
@@ -720,6 +724,67 @@ td .brand svg {
 }
 .rules .sectionTitle {
   height: 75px;
+}
+.leadSettings {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  padding: 0 22px 20px;
+}
+.leadSettings label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.leadSettings select {
+  max-width: 290px;
+}
+.leadSettings small {
+  color: var(--muted);
+}
+.rules th img {
+  display: none;
+}
+@media (max-width: 640px) {
+  .rules th img {
+    display: inline-block;
+    vertical-align: middle;
+  }
+  .rules th span {
+    display: none;
+  }
+  .rules td,
+  .rules th {
+    padding-inline: 2px;
+    font-size: 12px;
+  }
+  .rules td:first-child,
+  .rules th:first-child {
+    padding-left: 10px;
+  }
+  .rules td .brand {
+    gap: 4px;
+  }
+  .rules td img {
+    width: 18px;
+    height: 18px;
+  }
+  .leadSettings {
+    padding-inline: 14px;
+  }
+  .leadSettings label {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .leadSettings select {
+    max-width: 70%;
+  }
+  .lead.workbuddy {
+    font-size: 11px;
+  }
 }
 .rules td:not(:first-child),
 .rules th:not(:first-child) {
@@ -1479,6 +1544,9 @@ pre {
   display: grid;
   gap: 8px;
 }
+.agentPane .sessionName {
+  overflow-wrap: anywhere;
+}
 .agentPane input,
 .agentPane select {
   min-width: 0;
@@ -1672,6 +1740,7 @@ dialog footer {
   padding-block: 10px;
 }
 .scorePanel select {
+  max-width: 100%;
   font-size: 13px;
   padding: 7px 10px;
 }
