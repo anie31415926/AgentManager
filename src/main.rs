@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 use tiny_http::{Header, Request, Response, Server};
+mod activity;
 mod agent;
 mod mcp;
 mod providers;
@@ -59,6 +60,8 @@ struct Estimate {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default, rename = "codexTrial")]
+    codex_trial: bool,
     #[serde(default = "default_controller")]
     controller: String,
     #[serde(default, rename = "controllerModel")]
@@ -88,6 +91,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             controller: default_controller(),
+            codex_trial: false,
             controller_model: String::new(),
             pricing: Pricing::default(),
             version: 0,
@@ -106,6 +110,7 @@ impl Default for Config {
 }
 impl Config {
     fn portable(&mut self) {
+        self.codex_trial = false;
         self.version = 0;
         self.manual.clear();
         self.pricing.portable();
@@ -180,6 +185,17 @@ struct Hub {
 }
 type Shared = Arc<Mutex<Hub>>;
 impl Hub {
+    fn trial(&self) -> bool {
+        self.config.codex_trial && self.controller() == "codex"
+    }
+    fn trial_worker(&self, id: &str) -> bool {
+        // Unknown billing data must not silently authorize overage.
+        id != "grok"
+            || matches!(
+                self.probes[id]["billing"].as_str(),
+                Some("disabled" | "off")
+            )
+    }
     fn open(db: Connection) -> Result<Self> {
         db.execute_batch("CREATE TABLE IF NOT EXISTS snapshots(at INTEGER PRIMARY KEY, quota REAL, resets INTEGER, cost INTEGER);
         CREATE TABLE IF NOT EXISTS requests(client TEXT,request_id TEXT,job INTEGER UNIQUE,PRIMARY KEY(client,request_id));
@@ -189,6 +205,9 @@ impl Hub {
             id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT UNIQUE, day TEXT NOT NULL, at INTEGER NOT NULL,
             title TEXT NOT NULL, reflection TEXT, rating TEXT, revision INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS decisions(job INTEGER PRIMARY KEY,estimate REAL,data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS activity(
+            id INTEGER PRIMARY KEY, at INTEGER NOT NULL, event TEXT NOT NULL, controller TEXT NOT NULL,
+            kind TEXT NOT NULL, worker TEXT, model TEXT, reason TEXT NOT NULL, job INTEGER UNIQUE);
         CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,data TEXT);
         CREATE TABLE IF NOT EXISTS runs(job INTEGER PRIMARY KEY, model TEXT NOT NULL, label TEXT NOT NULL, effort TEXT, proof TEXT);
         CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY,day TEXT,time INTEGER,origin TEXT,worker TEXT,kind TEXT,size INTEGER,state TEXT,result TEXT,elapsed INTEGER,tokens INTEGER);
@@ -412,9 +431,12 @@ impl Hub {
         Ok(())
     }
     fn auto(&self, engineering: bool) -> Option<&'static str> {
+        self.suggest(if engineering { "tests" } else { "summary" }, false)
+    }
+    fn suggest(&self, kind: &str, agent: bool) -> Option<&'static str> {
         let job = Job {
             worker: "auto".into(),
-            kind: if engineering { "tests" } else { "summary" }.into(),
+            kind: kind.into(),
             source: String::new(),
             effort: String::new(),
             model: None,
@@ -423,7 +445,7 @@ impl Hub {
             policy_version: None,
             budget: None,
         };
-        let plan = self.plan(&job, false, &[]).ok()?;
+        let plan = self.plan(&job, agent, &[]).ok()?;
         IDS.iter().copied().find(|id| *id == plan.worker)
     }
     fn state(&self) -> Result<Value> {
@@ -558,6 +580,9 @@ fn submit(
     if let Some(client) = origin.strip_prefix("Agent:") {
         h.check_controller(client, controller_model)?;
         h.check_catalog(&h.config)?;
+        if h.trial() && items.len() != 1 {
+            return Err("Codex 经济试派每次只允许一单".into());
+        }
     }
     if h.count()? + items.len() as u32 > h.config.daily {
         return Err("超过今日派单上限".into());
@@ -600,6 +625,9 @@ fn submit(
     }
     let plans: Vec<_> = plans.into_iter().flatten().collect();
     if preview {
+        for plan in &plans {
+            activity::route(&h.db, plan, None)?;
+        }
         return Ok(plans.iter().map(|p| p.preview()).collect());
     }
     let mut replies = vec![];
@@ -624,6 +652,9 @@ fn submit(
             "INSERT INTO decisions(job,estimate,data) VALUES(?,?,?)",
             params![key, plan.estimate, serde_json::to_string(&plan)?],
         )?;
+        if agent {
+            activity::route(&tx, &plan, Some(key))?;
+        }
         replies.push(json!({"id":key,"worker":id,"model":plan.model,"request_id":req,"state":"running","reused":false,"decision":plan}));
         job.model = Some(plan.model.clone());
         job.effort = plan.effort.clone();
@@ -662,7 +693,10 @@ fn run_job(hub: Shared, key: i64, job: Job, plan: routing::Plan) {
             let mut h = hub.lock().unwrap();
             h.observe(&worker, v);
             h.model(&worker, &job)?;
-            if !h.eligible(&worker, consent) || (model == routing::FREE && !h.free_active()) {
+            if !h.eligible(&worker, consent)
+                || (model == routing::FREE && !h.free_active())
+                || (plan.trial && !h.trial_worker(&worker))
+            {
                 return Err("派单前复查未通过，未发送正文".into());
             }
             if h.config.manual.contains_key(&worker) {
@@ -774,6 +808,7 @@ fn api(hub: Shared, path: &str, body: &str) -> Result<Value> {
         "/api/connection" => Ok(agent::connection()),
         "/api/state" => hub.lock().unwrap().state(),
         "/api/analytics" => hub.lock().unwrap().analytics(),
+        "/api/activity" => activity::recent(&hub.lock().unwrap().db),
         "/api/scores" => hub.lock().unwrap().scores(
             serde_json::from_str::<Value>(body)?["days"]
                 .as_i64()

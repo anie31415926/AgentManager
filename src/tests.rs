@@ -61,6 +61,11 @@ fn concurrent_batch_invalidates_surprise_charge_and_deduplicates() {
     let h = hub.lock().unwrap();
     assert!(!h.busy);
     assert_eq!(h.count().unwrap(), 2);
+    let events = activity::recent(&h.db).unwrap();
+    assert_eq!(events.as_array().unwrap().len(), 2);
+    assert_eq!(events[0]["event"], "dispatch");
+    assert_eq!(events[0]["state"], "done");
+    assert!(!events.to_string().contains("parallel fixture"));
     assert_eq!(h.result(1, None).unwrap()["text"], "offline:doubao");
     assert_eq!(h.result(2, None).unwrap()["text"], "offline:workbuddy");
     assert_eq!(h.result(2, None).unwrap()["decision"]["budget"], "free");
@@ -582,6 +587,94 @@ fn agent_preview_is_local_and_enforces_rules() {
     assert_eq!(hub.lock().unwrap().count().unwrap(), 0);
     hub.lock().unwrap().config.mcp = false;
     assert!(ask("preview", json!({"kind":"proof"})).is_err());
+}
+#[test]
+fn codex_trial_limits_apply_to_auto_pinned_and_batch_but_not_manual_web() {
+    let mut h = sample();
+    assert!(!h.trial());
+    h.config.codex_trial = true;
+    h.config.preferred = Some("grok".into());
+    h.probes["grok"]["billing"] = json!("unlimited");
+    assert_ne!(h.choose(&job("auto"), true).unwrap(), "grok");
+    assert_eq!(h.choose(&job("grok"), false).unwrap(), "grok");
+    assert!(h.choose(&job("grok"), true).is_err());
+    h.probes["grok"]["billing"] = Value::Null;
+    assert!(h.choose(&job("grok"), true).is_err());
+    h.probes["grok"]["billing"] = json!("disabled");
+    assert_eq!(h.choose(&job("grok"), true).unwrap(), "grok");
+    h.probes["grok"]["billing"] = json!("unlimited");
+    let mut j = job("doubao");
+    j.budget = Some(Budget::Quality);
+    assert!(h.plan(&j, true, &[]).is_err());
+    j.budget = Some(Budget::Economy);
+    j.kind = "tests".into();
+    assert!(h.plan(&j, true, &[]).is_err());
+    j.kind = "fixtures".into();
+    h.probes["doubao"]["left"] = Value::Null;
+    assert!(h.plan(&j, true, &[]).unwrap().trial);
+    assert!(h.plan(&j, false, &[]).is_err());
+    h.config.credits = false;
+    assert!(h.plan(&j, true, &[]).is_err());
+    h.config.credits = true;
+    let mut copy = h.config.clone();
+    copy.portable();
+    assert!(!copy.codex_trial);
+    let hub = Arc::new(Mutex::new(h));
+    let status = agent::route(hub.clone(), json!({"client":"codex","op":"status"})).unwrap();
+    assert_eq!(status["providers"]["grok"]["ready"], false);
+    assert!(status["engineeringAuto"].is_null());
+    assert!(matches!(
+        status["fixturesAuto"].as_str(),
+        Some("doubao" | "workbuddy")
+    ));
+    assert_ne!(status["auto"], "grok");
+    assert_eq!(hub.lock().unwrap().state().unwrap()["auto"], "grok");
+    assert!(agent::route(
+        hub.clone(),
+        json!({"client":"codex","op":"batch-preview",
+        "args":{"tasks":[{"kind":"summary"},{"kind":"proof"}]}})
+    )
+    .is_err());
+    assert_eq!(hub.lock().unwrap().count().unwrap(), 0);
+}
+#[test]
+fn decision_trail_is_bounded_private_and_separate_from_dispatch() {
+    let hub = Arc::new(Mutex::new(sample()));
+    let ask = |op: &str, args: Value| {
+        agent::route(hub.clone(), json!({"client":"codex","op":op,"args":args}))
+    };
+    let local = json!({"kind":"fixtures","reason":"budget"});
+    assert!(agent::route(
+        hub.clone(),
+        json!({"client":"grok","op":"stay-local","args":local})
+    )
+    .is_err());
+    assert!(ask(
+        "stay-local",
+        json!({"kind":"proof","reason":"arbitrary notes"})
+    )
+    .is_err());
+    assert!(ask(
+        "stay-local",
+        json!({"kind":"proof","reason":"budget","source":"never store"})
+    )
+    .is_err());
+    assert!(ask(
+        "stay-local",
+        json!({"kind":"arbitrary notes","reason":"budget"})
+    )
+    .is_err());
+    for _ in 0..300 {
+        assert_eq!(ask("stay-local", local.clone()).unwrap()["sent"], false);
+    }
+    ask("preview", json!({"kind":"summary","source":"never store"})).unwrap();
+    let events = api(hub.clone(), "/api/activity", "{}").unwrap();
+    assert_eq!(events.as_array().unwrap().len(), 300);
+    assert_eq!(events[0]["event"], "preview");
+    assert_eq!(events[1]["event"], "local");
+    assert!(!events.to_string().contains("never store"));
+    assert!(ask("status", json!({})).unwrap().get("activity").is_none());
+    assert_eq!(hub.lock().unwrap().count().unwrap(), 0);
 }
 #[test]
 fn codex_five_hour_window_binds_before_weekly() {

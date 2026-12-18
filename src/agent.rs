@@ -61,6 +61,11 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
     let model = req["clientModel"].as_str().unwrap_or_default();
     let args = req["args"].clone();
     match req["op"].as_str().unwrap_or_default() {
+        "stay-local" => {
+            let h = hub.lock().unwrap();
+            h.check_controller(client, model)?;
+            activity::stay_local(&h, serde_json::from_value(args)?)
+        }
         "reflect" | "feedback" => {
             let h = hub.lock().unwrap();
             h.check_controller(client, model)?;
@@ -74,8 +79,27 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
             let h = hub.lock().unwrap();
             let mut v = h.state()?;
             v.as_object_mut().unwrap().remove("jobs");
+            // Web routes can include manually approved workers unavailable to this client.
+            let allowed = h.config.mcp
+                && h.check_controller(client, model).is_ok()
+                && h.check_catalog(&h.config).is_ok();
+            v["canDelegate"] = json!(allowed);
+            for (key, kind) in [
+                ("auto", "summary"),
+                ("engineeringAuto", "tests"),
+                ("fixturesAuto", "fixtures"),
+            ] {
+                v[key] = if allowed {
+                    json!(h.suggest(kind, true))
+                } else {
+                    Value::Null
+                };
+            }
             for id in IDS {
                 let p = &mut v["providers"][id];
+                if !allowed || (h.trial() && !h.trial_worker(id)) {
+                    p["ready"] = json!(false);
+                }
                 p["modelCount"] = json!(p["models"].as_array().map_or(0, Vec::len));
                 if let Some(o) = p.as_object_mut() {
                     o.remove("models");
@@ -83,11 +107,6 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
             }
             v["client"] = json!(client);
             v["clientModel"] = json!(model);
-            v["canDelegate"] = json!(
-                h.config.mcp
-                    && h.check_controller(client, model).is_ok()
-                    && h.check_catalog(&h.config).is_ok()
-            );
             v["version"] = json!(VERSION);
             if req["op"] == "doctor" {
                 v["installation"] = connection()
@@ -275,6 +294,9 @@ fn usage() {
         "Active controller: codex, or doubao/workbuddy with --client NAME --controller-model ID before COMMAND.\n  reflect (UTF-8 JSON on stdin) | feedback (latest human ratings)"
     );
     println!("Batch: batch-preview | batch   Read up to three tasks as UTF-8 JSON on stdin");
+    println!(
+        "Local decision: stay-local KIND authorization|budget|quality|verification|unavailable"
+    );
     println!("Review: AI-Hub.exe [--client NAME] review ID accepted|edited|rejected|unrated");
     println!("AI Hub {VERSION} (Windows x64)\nAI-Hub.exe [--client NAME] COMMAND\n  doctor | status | models WORKER | jobs | result ID [WAIT_SECONDS]\n  preview | dispatch        Read one UTF-8 JSON task on stdin\n  batch-preview | batch     Read UTF-8 JSON with tasks array on stdin\n  review ID VERDICT\n  mcp                       Start stdio MCP\n  mcp-config                Print MCP configuration for this location\n  export-policy             Print portable policy without manual balances\n  serve                     Run the dashboard on http://{ADDR}");
 }
@@ -301,6 +323,7 @@ fn action(client: &str, model: &str, op: &str, rest: &[String]) -> Result<Value>
             return Ok(json!(policy));
         }
         "doctor" | "status" | "jobs" | "feedback" => json!({}),
+        "stay-local" if rest.len() == 2 => json!({"kind":rest[0],"reason":rest[1]}),
         "models" => json!({"worker":rest.first()}),
         "review" => {
             json!({"id":rest.first().ok_or("需要任务编号")?.parse::<i64>()?,"verdict":rest.get(1)})

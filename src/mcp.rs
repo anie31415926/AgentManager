@@ -16,7 +16,7 @@ fn tools() -> Value {
         "model":{"type":"string","description":"Exact ID from hub_models, omit for saved default"},
         "effort":{"type":"string","description":"Doubao only, from the selected model's efforts"}
     });
-    let preview=spec("preview","Preview without generation. Check reviews30d for this exact provider, model and task kind; null means unreviewed. Pin worker/model when dispatching.",input.clone(),json!(["kind"]));
+    let preview=spec("preview","Preview by kind only; no source, generation or charge. Logs local route metadata. Null reviews30d means untried, not failed. Pin the route when dispatching.",input.clone(),json!(["kind"]));
     let group = |fields: Value, required: Value| json!({"tasks":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"object","additionalProperties":false,"properties":fields,"required":required}}});
     let batch_preview=spec("batch_preview","Reserve nothing. Preview up to three independent tasks, one per platform, in input order. No generation.",group(input.clone(),json!(["kind"])),json!(["tasks"]));
     input["source"] = json!({"type":"string","minLength":1,"maxLength":6000});
@@ -84,7 +84,7 @@ pub fn serve(client: &str, model: &str) -> Result<()> {
                     Some(s @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => s,
                     _ => "2025-06-18",
                 };
-                json!({"protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":"ai-hub","version":VERSION},"instructions":"Proactively consider AI Hub for substantial, verifiable, authorized public text or synthetic fixtures. Skip trivial or sensitive work. Check hub_status first. Only dispatch if canDelegate and your session matches config.controller and config.controllerModel. Never change identities. Preview before dispatch. Check reviews30d, choose a small first task, inspect results independently and record adoption with hub_review. Keep planning, visuals, core logic and sign-off with the selected controller. No re-delegation."})
+                json!({"protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":"ai-hub","version":VERSION},"instructions":"For substantial public text or synthetic data work, proactively isolate one useful verifiable subtask. Skip sensitive or trivial tasks. Check hub_status for canDelegate and matching controller/model, then hub_preview without source. When data, provider and spend are authorized, dispatch one small trial without waiting for a reminder; otherwise stay local. Check reviews30d, independently verify and report adoption with hub_review. No retries, identity changes, nested delegation, private code, planning, design or final approval."})
             }
             "ping" => json!({}),
             "tools/list" => tools(),

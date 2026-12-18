@@ -96,6 +96,8 @@ impl Pricing {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
+    #[serde(skip)]
+    pub trial: bool,
     pub review: String,
     pub controller_model: String,
     pub worker: String,
@@ -164,6 +166,13 @@ impl Hub {
     pub fn plan(&self, job: &Job, agent: bool, occupied: &[String]) -> Result<Plan> {
         let prices = &self.config.pricing;
         let tier = job.budget.unwrap_or(prices.budget);
+        let trial = agent && self.trial();
+        if trial
+            && (matches!(tier, Budget::Balanced | Budget::Quality)
+                || (job.engineering() && job.kind != "fixtures"))
+        {
+            return Err("Codex 试派仅限经济或免费档的公开文本与虚构数据".into());
+        }
         let auto = job.worker == "auto";
         let preferred = self
             .config
@@ -186,6 +195,10 @@ impl Hub {
         let mut last_error = "没有符合当前档位、额度与权限的模型";
         for &id in &IDS[1..] {
             if (!auto && job.worker != id) || occupied.iter().any(|x| x == id) {
+                continue;
+            }
+            if trial && !self.trial_worker(id) {
+                last_error = "Grok 超额计费未确认关闭，不参与 Codex 经济试派";
                 continue;
             }
             let p = self.info(id);
@@ -254,7 +267,10 @@ impl Hub {
                     last_error = "高价或未知档位需要授权价格档案与均衡/质量档";
                     continue;
                 }
-                if auto
+                if trial && (premium || (!free && id != "grok" && !self.config.credits)) {
+                    continue;
+                }
+                if (auto || trial)
                     && !free
                     && id == "workbuddy"
                     && !self.verified_model(model)
@@ -264,7 +280,7 @@ impl Hub {
                 }
                 let consent = manual
                     || free
-                    || (!job.engineering()
+                    || ((!job.engineering() || (trial && job.kind == "fixtures"))
                         && (self.credits_allowed(id, model) || (approved && p["left"].is_null())));
                 if !self.eligible(id, consent) {
                     continue;
@@ -308,7 +324,10 @@ impl Hub {
                     .unwrap_or_default();
                 let mut feedback = 0.;
                 if let Some(h) = &history {
-                    if auto && n >= 3. && h["rejected"].as_f64().unwrap_or_default() * 2. >= n {
+                    if (auto || trial)
+                        && n >= 3.
+                        && h["rejected"].as_f64().unwrap_or_default() * 2. >= n
+                    {
                         continue;
                     }
                     feedback = (h["accepted"].as_f64().unwrap_or_default()
@@ -430,6 +449,7 @@ impl Hub {
                     reason.push("价格未知".into())
                 }
                 choices.push(Plan {
+                    trial,
                     review: self.controller().into(),
                     controller_model: self.config.controller_model.clone(),
                     worker: id.into(),

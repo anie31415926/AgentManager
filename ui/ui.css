@@ -573,6 +573,43 @@ footer button svg {
   color: var(--muted);
   white-space: nowrap;
 }
+.recordModes {
+  width: min(240px, 100%);
+  grid-template-columns: 1fr 1fr;
+  background: #e6ecef;
+}
+.decisionRow {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 132px 168px minmax(0, 1fr) auto;
+  padding: 15px 21px;
+  gap: 14px;
+  font-size: 13px;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.decisionRow small {
+  display: block;
+  margin-top: 5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.decisionRow .status {
+  display: inline-flex;
+}
+@media (max-width: 760px) {
+  .decisionRow {
+    grid-template-columns: 1fr 1fr;
+    padding: 14px;
+    gap: 8px;
+  }
+  .decisionDetail {
+    grid-column: 1 / -1;
+  }
+  .decisionRow .link {
+    justify-self: start;
+  }
+}
 .modes .picked {
   background: white;
   color: #097862;
@@ -799,6 +836,15 @@ td .brand svg {
 }
 .settings h2 {
   margin-bottom: 6px;
+}
+.trialNote {
+  display: block;
+  margin-top: 5px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.settings .switch {
+  flex-shrink: 0;
 }
 input,
 textarea,

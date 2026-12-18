@@ -529,6 +529,143 @@ function Quick({ d, save, go }) {
     </section>
   );
 }
+const events = { preview: "仅预览", dispatch: "已派单", local: "本地处理" };
+function DecisionLog({ d, view }) {
+  const [data, setData] = useState(null),
+    [error, fail] = useState(""),
+    [filter, setFilter] = useState(""),
+    [limit, more] = useState(12);
+  useEffect(() => {
+    let current = true;
+    api("activity")
+      .then((rows) => {
+        if (current) {
+          setData(rows);
+          fail("");
+        }
+      })
+      .catch((e) => {
+        if (current) fail(e.message);
+      });
+    return () => {
+      current = false;
+    };
+  }, [d]);
+  const rows = (data || []).filter((r) => !filter || r.event === filter);
+  return (
+    <section className="panel">
+      <div className="sectionTitle">
+        <h2>Agent 调度</h2>
+        <div className="filters">
+          <select
+            aria-label="调度动作"
+            value={filter}
+            onChange={(e) => {
+              setFilter(e.target.value);
+              more(12);
+            }}
+          >
+            <option value="">全部动作</option>
+            {Object.entries(events).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+      {error ? (
+        <p className="notice warn">{error}</p>
+      ) : !data ? (
+        <div className="empty">
+          <LoaderCircle className="spin" />
+        </div>
+      ) : !rows.length ? (
+        <div className="empty">
+          <Inbox />
+          暂无调度记录
+        </div>
+      ) : (
+        rows.slice(0, limit).map((r, i) => {
+          const job = r.job && d.jobs.find((j) => j.id === r.job);
+          return (
+            <div className="decisionRow" key={i}>
+              <div>
+                <span
+                  className={
+                    "status " +
+                    (r.event === "dispatch"
+                      ? "green"
+                      : r.event === "preview"
+                        ? "blue"
+                        : "")
+                  }
+                >
+                  {events[r.event]}
+                </span>
+                <small>{fmt(r.at)}</small>
+              </div>
+              <div>
+                <b>{kinds[r.kind]}</b>
+                <small>
+                  {names[r.controller]}
+                  {r.worker && " → " + names[r.worker]}
+                </small>
+              </div>
+              <div className="decisionDetail">
+                {r.model && <b>{r.model}</b>}
+                <small>{r.reason}</small>
+              </div>
+              {r.job &&
+                (job ? (
+                  <button className="link" onClick={() => view(job)}>
+                    #{r.job} · {states[r.state]}
+                    <ChevronRight size={15} />
+                  </button>
+                ) : (
+                  <small>
+                    #{r.job} · {states[r.state]}
+                  </small>
+                ))}
+            </div>
+          );
+        })
+      )}
+      {rows.length > limit && (
+        <div className="pager">
+          <button className="link" onClick={() => more(limit + 12)}>
+            更多记录 <ChevronRight size={15} />
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function TaskRecords({ d, view }) {
+  const [decisions, showDecisions] = useState(false);
+  return (
+    <>
+      <div className="modes recordModes" role="group" aria-label="任务视图">
+        {["派单明细", "调度决策"].map((label, i) => (
+          <button
+            key={label}
+            aria-pressed={decisions === !!i}
+            className={decisions === !!i ? "picked" : ""}
+            onClick={() => showDecisions(!!i)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {decisions ? (
+        <DecisionLog d={d} view={view} />
+      ) : (
+        <HistoryView d={d} all view={view} />
+      )}
+    </>
+  );
+}
 function HistoryView({ d, all = false, go, view }) {
   const [filter, setFilter] = useState(""),
     [status, setStatus] = useState(""),
@@ -1562,6 +1699,20 @@ function Rules({ d, save }) {
             label="允许 Agent 派单"
             value={c.mcp}
             onChange={(mcp) => set({ ...c, mcp })}
+          />
+        </div>
+        <div className="split">
+          <div>
+            Codex 经济试派
+            <small className="trialNote">
+              单次一单 · 公开文本与虚构数据 · 允许普通积分 ·
+              排除超额计费未关闭的 Grok
+            </small>
+          </div>
+          <Switch
+            label="Codex 经济试派"
+            value={c.codexTrial}
+            onChange={(codexTrial) => set({ ...c, codexTrial })}
           />
         </div>
         <div className="split">
@@ -3165,7 +3316,7 @@ function App() {
               <HistoryView d={d} go={() => go(1)} view={view} />
             </>
           )}
-          {tab === 1 && <HistoryView d={d} all view={view} />}
+          {tab === 1 && <TaskRecords d={d} view={view} />}
           {tab === 2 && <Rules d={d} save={save} />}
           {tab === 3 && <Library d={d} save={save} edit={edit} show={show} />}
           {tab === 4 && <Analytics d={d} />}
