@@ -19,7 +19,8 @@ fn tools() -> Value {
     let preview=spec("preview","Preview by kind only; no source, generation or charge. Logs local route metadata. Null reviews30d means untried, not failed. Pin the route when dispatching.",input.clone(),json!(["kind"]));
     let group = |fields: Value, required: Value| json!({"tasks":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"object","additionalProperties":false,"properties":fields,"required":required}}});
     let batch_preview=spec("batch_preview","Reserve nothing. Preview up to three independent tasks, one per platform, in input order. No generation.",group(input.clone(),json!(["kind"])),json!(["tasks"]));
-    input["source"] = json!({"type":"string","minLength":1,"maxLength":6000});
+    input["instruction"] = json!({"type":"string","maxLength":5999,"description":"Controller brief: task, fields, format and acceptance criteria within kind. For extract specify fields or default to action items. 6000 chars total with source."});
+    input["source"] = json!({"type":"string","minLength":1,"maxLength":6000,"description":"Authorized data only; put directions in instruction."});
     input["request_id"] = json!({"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$","description":"Unique per task and client. Reusing a key returns the original job, never a new submission."});
     json!({"tools":[
         spec("status","Read live provider health, quota, sync state and routing policy.",json!({}),json!([])),

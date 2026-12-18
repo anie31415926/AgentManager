@@ -399,6 +399,9 @@ impl Hub {
                     "Flash 经济候选"
                 };
                 let mut reason = vec![cost.to_owned()];
+                if !job.instruction.trim().is_empty() {
+                    reason.push("自定义要求".into());
+                }
                 if let Some(target) = preferred {
                     let name = match target {
                         "grok" => "Grok",

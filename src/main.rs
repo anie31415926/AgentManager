@@ -165,12 +165,17 @@ struct Job {
     #[serde(default)]
     expected: Option<String>,
     kind: String,
+    #[serde(default)]
+    instruction: String,
     source: String,
     worker: String,
     #[serde(default)]
     confirm: bool,
 }
 impl Job {
+    fn input_len(&self) -> usize {
+        self.instruction.chars().count() + self.source.chars().count()
+    }
     fn engineering(&self) -> bool {
         KINDS[4..].contains(&self.kind.as_str())
     }
@@ -437,6 +442,7 @@ impl Hub {
         let job = Job {
             worker: "auto".into(),
             kind: kind.into(),
+            instruction: String::new(),
             source: String::new(),
             effort: String::new(),
             model: None,
@@ -481,9 +487,9 @@ impl Hub {
         }
         if !KINDS.contains(&job.kind.as_str())
             || job.source.trim().is_empty()
-            || job.source.chars().count() > 6000
+            || job.input_len() > 6000
         {
-            return Err("仅接受限定任务，输入限 1 至 6000 字".into());
+            return Err("仅接受限定任务，原文不能为空，任务要求和原文合计最多 6000 字".into());
         }
         if job.engineering() && !providers::engineering_ready() {
             return Err("未检测到 Node.js，无法归档工程候选".into());
@@ -636,7 +642,7 @@ fn submit(
     for ((mut job, req), plan) in items.into_iter().zip(plans) {
         let id = &plan.worker;
         tx.execute("INSERT INTO jobs(day,time,origin,worker,kind,size,state,result,elapsed) VALUES(?,?,?,?,?,?,'running','',0)",
-            params![today(),now(),origin,id,job.kind,job.source.chars().count()])?;
+            params![today(),now(),origin,id,job.kind,job.input_len()])?;
         let key = tx.last_insert_rowid();
         if let Some(ref k) = req {
             tx.execute(
@@ -710,7 +716,7 @@ fn run_job(hub: Shared, key: i64, job: Job, plan: routing::Plan) {
                 h.config = next;
             }
         }
-        executor::execute(&worker, &job.kind, &job.source, &model, &job.effort)
+        executor::execute(&worker, &job, &model)
     })();
     let mut proof = None;
     let usage = attempt

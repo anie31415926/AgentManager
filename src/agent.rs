@@ -294,6 +294,7 @@ fn usage() {
         "Active controller: codex, or doubao/workbuddy with --client NAME --controller-model ID before COMMAND.\n  reflect (UTF-8 JSON on stdin) | feedback (latest human ratings)"
     );
     println!("Batch: batch-preview | batch   Read up to three tasks as UTF-8 JSON on stdin");
+    println!("Dispatch: optional instruction (controller brief) + source (data only), 6000 characters combined.");
     println!(
         "Local decision: stay-local KIND authorization|budget|quality|verification|unavailable"
     );

@@ -63,9 +63,9 @@ const nav = [
 ];
 const kinds = {
   summary: "文本摘要",
-  extract: "待办提取",
+  extract: "信息提取",
   proof: "文字校对",
-  translate: "翻译为中文",
+  translate: "文本翻译",
   tests: "编写单元测试",
   annotate: "补充代码注释",
   fixtures: "生成测试数据",
@@ -1857,6 +1857,7 @@ function Library({ d, save, edit, show }) {
 }
 function Composer({ d, close, submitted, report, initial }) {
   const [kind, setKind] = useState("summary"),
+    [instruction, setInstruction] = useState(""),
     [source, setSource] = useState(""),
     [worker, setWorker] = useState(
       initial.idHint ||
@@ -1869,6 +1870,8 @@ function Composer({ d, close, submitted, report, initial }) {
   const [override, change] = useState(initial.modelHint || ""),
     [effort, setEffort] = useState("");
   const eng = engineering(kind);
+  const inputLength =
+    Array.from(instruction.trim()).length + Array.from(source).length;
   const [budget, setBudget] = useState(d.config.pricing.budget);
   const [preview, update] = useState(null);
   const query = JSON.stringify({
@@ -1953,12 +1956,13 @@ function Composer({ d, close, submitted, report, initial }) {
               : "";
   async function send(e) {
     e.preventDefault();
-    if (sending || reason) return;
+    if (sending || reason || inputLength > 6000 || !source.trim()) return;
     setSending(true);
     try {
       const j = await api("dispatch", {
         kind,
         worker,
+        instruction: instruction.trim(),
         source,
         confirm,
         expected: target,
@@ -2062,19 +2066,38 @@ function Composer({ d, close, submitted, report, initial }) {
             </label>
           )}
           <label>
+            任务要求（可选）
+            <textarea
+              rows={2}
+              value={instruction}
+              onChange={(e) => setInstruction(e.target.value)}
+              placeholder={
+                kind === "extract"
+                  ? "指定字段与格式，留空提取待办、负责人和期限"
+                  : kind === "translate"
+                    ? "目标语言、术语和格式，留空译为简体中文"
+                    : "处理目标、输出格式和验收标准"
+              }
+            />
+          </label>
+          <label>
             <div className="split">
               {eng ? "已授权代码或数据规格" : "待处理原文"}
-              <em>{source.length} / 6000</em>
+              <em>合计 {inputLength} / 6000</em>
             </div>
             <textarea
               rows={4}
-              maxLength={6000}
               placeholder="仅限已授权、非敏感的文本"
               required
               value={source}
               onChange={(e) => setSource(e.target.value)}
             />
           </label>
+          {inputLength > 6000 && (
+            <p className="notice warn" role="alert">
+              任务要求和原文合计超出 {inputLength - 6000} 字
+            </p>
+          )}
           {eng && <p className="notice">单文件候选 · 仅归档，待主控复核</p>}
           {ready?.error && (
             <p className="notice warn" role="alert">
@@ -2107,7 +2130,11 @@ function Composer({ d, close, submitted, report, initial }) {
           <button
             className="primary"
             disabled={
-              !!reason || !source.trim() || sending || (need && !confirm)
+              !!reason ||
+              !source.trim() ||
+              inputLength > 6000 ||
+              sending ||
+              (need && !confirm)
             }
           >
             <Send />

@@ -49,7 +49,17 @@ WorkBuddy 节点使用官方 CodeBuddy Code CLI，需要 Node.js 22+。运行 `n
 
 用 hub_status 查策略，hub_models 查目录，hub_preview 先预览。只有授权才用 hub_dispatch，参数为 kind、source、预览选中的 worker、model、budget、policyVersion 及相同的 effort、唯一 request_id。CLI 的 preview 和 dispatch 都从标准输入接收 UTF-8 JSON。相同客户端和 request_id 只对应第一笔任务，不要复用到不同任务。断开后用 hub_jobs 查最近 20 条、hub_result 查结果，或用 `.\AI-Hub.exe --client codex jobs` 和 `.\AI-Hub.exe --client codex result 17 25`（将 17 换成真实编号）。不自动补发。
 
-0.4 起，旧 Agent 需要补齐以上预览字段才能派单。默认经济档，指定 `"budget":"free"` 时没有已核实的限免就停止。只需一个任务不要凑批次。多个独立任务先用 `hub_batch_preview`，例如以下命令只预览，不发送正文：
+0.5.2 起，单次和批次派单均可给每项增加 `instruction`，由主控自行写清任务要求。预览只选类型，不传原文或要求。以下是派单内容片段，实际提交还要补齐预览路线及 request_id：
+
+```json
+{
+  "kind": "extract",
+  "instruction": "提取地点和温度，按温度从低到高返回 JSON 数组。字段为 name 与 celsius，温度为数字，未记录的地点排除。",
+  "source": "甲站 19℃，乙站未记录，丙站 12℃。"
+}
+```
+
+不要把指令混入 source。instruction 与 source 合计不超过 6000 字，省略要求时使用原模板，extract 默认只提取待办。默认经济档，指定 `"budget":"free"` 时没有已核实的限免就停止。只需一个任务不要凑批次。多个独立任务先用 `hub_batch_preview`，例如以下命令只预览，不发送正文：
 
 ```powershell
 '{"tasks":[{"kind":"summary"},{"kind":"proof"}]}' | .\AI-Hub.exe --client codex batch-preview
