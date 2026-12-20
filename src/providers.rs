@@ -97,6 +97,13 @@ pub(crate) fn prepare_grok_worker_home(dir: &std::path::Path) -> Result<PathBuf>
     Ok(home)
 }
 
+// Grok's read-only catalog needs the installed profile. A fresh worker directory
+// can return just the "default" alias when catalog discovery times out.
+// No user text or arbitrary CLI flags may reach the installed profile.
+pub(super) fn profile_catalog(args: &[&str], input: &str) -> bool {
+    input.is_empty() && args == ["models"]
+}
+
 fn run(name: &str, args: &[&str], input: &str, secs: u64) -> Result<String> {
     let path = executable(name).ok_or("未找到执行程序，请检查本机安装或 AI_HUB 路径配置")?;
     let dir = env::temp_dir().join(format!(
@@ -126,6 +133,10 @@ fn run(name: &str, args: &[&str], input: &str, secs: u64) -> Result<String> {
             cmd.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
         }
         if name == "grok" {
+            cmd.env("GROK_CURSOR_MCPS_ENABLED", "0")
+                .env("GROK_CLAUDE_MCPS_ENABLED", "0");
+        }
+        if name == "grok" && !profile_catalog(args, input) {
             let home = prepare_grok_worker_home(&dir)?;
             let auth = env::var_os("GROK_AUTH_PATH")
                 .map(PathBuf::from)
@@ -138,9 +149,7 @@ fn run(name: &str, args: &[&str], input: &str, secs: u64) -> Result<String> {
                         })
                         .join("auth.json")
                 });
-            cmd.env("GROK_HOME", &home)
-                .env("GROK_CURSOR_MCPS_ENABLED", "0")
-                .env("GROK_CLAUDE_MCPS_ENABLED", "0");
+            cmd.env("GROK_HOME", &home);
             if auth.is_file() {
                 cmd.env("GROK_AUTH_PATH", &auth);
             }
@@ -247,8 +256,10 @@ fn catalog(raw: &Value) -> Result<Vec<Value>> {
     }
     Ok(models)
 }
-fn grok() -> Result<Value> {
-    let list = run("grok", &["models"], "", 20)?;
+pub(super) fn grok_models(list: &str) -> Result<Vec<Value>> {
+    let list = list
+        .split_once("Available models:")
+        .map_or(list, |(_, items)| items);
     let models: Vec<_> = ["4.7", "4.6", "4.5"]
         .iter()
         .filter_map(|ver| {
@@ -261,7 +272,18 @@ fn grok() -> Result<Value> {
     if models.is_empty() {
         return Err("无自有模型".into());
     }
-    let data: Value = serde_json::from_str(&run("grok", &["usage", "--json"], "", 38)?)?;
+    Ok(models)
+}
+
+fn grok() -> Result<Value> {
+    // Independent, read-only probes. An incomplete answer still blocks dispatch.
+    let (catalog, usage) = thread::scope(|scope| {
+        let catalog = scope.spawn(|| run("grok", &["models"], "", 35));
+        let usage = run("grok", &["usage", "--json"], "", 38);
+        (catalog.join(), usage)
+    });
+    let models = grok_models(&catalog.map_err(|_| "读取模型目录失败")??)?;
+    let data: Value = serde_json::from_str(&usage?)?;
     if data["status"] != "ok" || !data["partialFailure"].is_null() {
         return Err("额度查询不完整".into());
     }
@@ -396,6 +418,52 @@ impl CodexCounters {
     }
 }
 
+// An explicit account check is metadata-only. There is no user message and
+// nothing from the account record is logged, persisted or returned to HTTP.
+pub(super) fn codebuddy_account_record(raw: &str) -> Option<bool> {
+    raw.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|v| {
+            let r = &v["response"];
+            if v["type"] != "control_response"
+                || r["request_id"] != "hub-check"
+                || r["subtype"] != "success"
+            {
+                return None;
+            }
+            let account = r["response"].get("account")?;
+            Some(["userId", "uid"].iter().any(|key| {
+                let id = &account[key];
+                id.as_str().is_some_and(|s| !s.is_empty()) || id.as_u64().is_some_and(|i| i > 0)
+            }))
+        })
+}
+
+pub fn codebuddy_account() -> Option<bool> {
+    let control = json!({"type":"control_request","request_id":"hub-check","request":{"subtype":"initialize"}});
+    let out = run(
+        "workbuddy",
+        &[
+            "--print",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "",
+            "--no-session-persistence",
+        ],
+        &format!("{control}\n"),
+        15,
+    )
+    .ok()?;
+    codebuddy_account_record(&out)
+}
+
 pub fn probe(id: &str) -> Value {
     let result = match id {
         "codex" => codex(),
@@ -411,7 +479,22 @@ pub fn probe(id: &str) -> Value {
             .map(|models| json!({"online":true,"models":models})),
         _ => Err("未知节点".into()),
     };
-    let mut v = result.unwrap_or_else(|_| json!({"online":false}));
+    // Never expose native stderr, login output or account identifiers to the UI.
+    let mut v = result.unwrap_or_else(|error| {
+        let reason = match id {
+            "codex" => "暂无有效的本机会话快照",
+            "workbuddy" if codebuddy_entry().is_none() => "缺少 CodeBuddy CLI",
+            _ if executable(id).is_none() => "未找到本机执行程序",
+            "workbuddy" => "无法读取模型目录，请检查 CLI 版本",
+            "grok" if error.to_string() == "无自有模型" => {
+                "目录缺少支持的 Grok 型号，请重新同步"
+            }
+            "grok" if error.to_string().contains("超时") => "查询超时，请检查网络后重新同步",
+            "grok" => "模型或额度校验失败，请检查登录与网络",
+            _ => "登录或模型校验失败，请检查授权与网络",
+        };
+        json!({"online":false,"issue":reason})
+    });
     if id == "workbuddy" {
         v["transport"] = json!("codebuddy-cli");
     }

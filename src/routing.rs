@@ -39,6 +39,8 @@ pub struct Pricing {
     pub limits: BTreeMap<String, Limits>,
     pub rates: Vec<Rate>,
     pub explore: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub strict: bool,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -57,7 +59,42 @@ pub struct Rate {
     pub allow: bool,
     pub strengths: Vec<String>,
 }
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
 impl Pricing {
+    // The same check applies to automatic, pinned, manual and batch routes.
+    pub(super) fn credit_guard(
+        &self,
+        id: &str,
+        estimate: Option<f64>,
+        spent: f64,
+        unknown: i64,
+    ) -> std::result::Result<(), &'static str> {
+        let limits = self.limits.get(id);
+        if self.strict {
+            if !estimate.is_some_and(|n| n.is_finite() && n > 0.) {
+                return Err("严格费用保护：缺少有效估价，请设置价格档案");
+            }
+            if !limits.is_some_and(|l| l.single > 0. && l.daily > 0.) {
+                return Err("严格费用保护：请设置单笔和每日积分上限");
+            }
+        }
+        if let Some(l) = limits {
+            if l.single > 0. && estimate.is_none_or(|n| n > l.single + 1e-9) {
+                return Err("预估超出单笔积分上限或费用未知");
+            }
+            if l.daily > 0. && (unknown > 0 || estimate.is_none_or(|n| spent + n > l.daily + 1e-9))
+            {
+                return Err("预估超出每日积分上限或今日有未知费用");
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn grok_guard(&self, v: &Value) -> bool {
+        !self.strict || matches!(v["billing"].as_str(), Some("disabled" | "off"))
+    }
     pub fn valid(&self) -> bool {
         let mut seen = HashSet::new();
         let credit = |s: &str| matches!(s, "doubao" | "workbuddy");
@@ -289,16 +326,15 @@ impl Hub {
                 } else {
                     (None, "unknown")
                 };
-                if !free {
-                    if let Some(l) = prices.limits.get(id) {
-                        if (l.single > 0. && estimate.is_none_or(|n| n > l.single + 1e-9))
-                            || (l.daily > 0.
-                                && (unknown > 0
-                                    || estimate.is_none_or(|n| spent + n > l.daily + 1e-9)))
-                        {
-                            last_error = "预估超出积分预算或存在未知费用";
-                            continue;
-                        }
+                if id == "grok" {
+                    if !prices.grok_guard(&p) {
+                        last_error = "严格费用保护：未确认 Grok 已关闭超额计费";
+                        continue;
+                    }
+                } else if !free {
+                    if let Err(reason) = prices.credit_guard(id, estimate, spent, unknown) {
+                        last_error = reason;
+                        continue;
                     }
                 }
                 let history = self.reviews(Some((id, model, &job.kind)))?.pop();

@@ -943,3 +943,219 @@ fn embedded_collection() {
     assert_eq!(v["tested"], false);
     assert!(v["sha256"].as_str().unwrap().len() == 64);
 }
+
+#[test]
+fn strict_budget_fixtures() {
+    let rows: Vec<Value> =
+        serde_json::from_str(include_str!("../tests/credit_limits.json")).unwrap();
+    assert_eq!(rows.len(), 10);
+    let mut p = Pricing {
+        strict: true,
+        ..Default::default()
+    };
+    for r in rows {
+        p.limits.insert(
+            "doubao".into(),
+            routing::Limits {
+                single: r["single"].as_f64().unwrap(),
+                daily: r["daily"].as_f64().unwrap(),
+            },
+        );
+        let allowed = p
+            .credit_guard(
+                "doubao",
+                r["estimate"].as_f64(),
+                r["spent"].as_f64().unwrap(),
+                r["unknown"].as_i64().unwrap(),
+            )
+            .is_ok();
+        assert_eq!(allowed, r["allow"].as_bool().unwrap(), "{}", r["case"]);
+    }
+}
+
+#[test]
+fn strict_applies_to_web_agent_free_and_grok() {
+    let mut h = sample();
+    h.config.preferred = Some("grok".into());
+    h.probes["grok"]["billing"] = json!("unlimited");
+    assert_eq!(h.plan(&job("auto"), true, &[]).unwrap().worker, "grok");
+    h.config.pricing.strict = true;
+    assert!(h.plan(&job("auto"), true, &[]).is_err());
+    for id in ["doubao", "workbuddy", "grok"] {
+        let mut j = job(id);
+        j.confirm = true;
+        assert!(h.plan(&j, false, &[]).is_err());
+        assert!(h.plan(&j, true, &[]).is_err());
+    }
+    h.probes["grok"]["billing"] = Value::Null;
+    assert!(h.plan(&job("grok"), true, &[]).is_err());
+    h.probes["grok"]["billing"] = json!("disabled");
+    assert!(h.plan(&job("grok"), true, &[]).is_ok());
+    h.probes["grok"]["cost"] = json!(1);
+    assert!(h.plan(&job("grok"), true, &[]).is_err());
+    h.config.pricing.limits.insert(
+        "doubao".into(),
+        routing::Limits {
+            single: 1.,
+            daily: 2.,
+        },
+    );
+    assert!(h.plan(&job("doubao"), true, &[]).is_err());
+    h.config
+        .pricing
+        .rates
+        .push(priced("doubao", providers::default_model("doubao"), 1.));
+    assert!(h.plan(&job("doubao"), true, &[]).is_ok());
+    h.config.pricing.free_until = now() + 300;
+    h.probes["workbuddy"] = offline::probe("workbuddy");
+    let mut j = job("auto");
+    j.budget = Some(Budget::Free);
+    assert_eq!(h.plan(&j, true, &[]).unwrap().model, routing::FREE);
+    let mut legacy = json!(h.config.pricing);
+    legacy.as_object_mut().unwrap().remove("strict");
+    assert!(!serde_json::from_value::<Pricing>(legacy).unwrap().strict);
+}
+
+#[test]
+fn summary_status_distinguishes_verification_and_daily_cap() {
+    let mut h = sample();
+    h.probes["workbuddy"]["transport"] = json!("codebuddy-cli");
+    assert_eq!(h.summary_access("workbuddy", 0), (true, false));
+    assert_eq!(h.summary_access("grok", 0), (true, true));
+    assert_eq!(h.summary_access("grok", 20), (false, false));
+    h.config.mode = "manual".into();
+    assert_eq!(h.summary_access("grok", 0), (true, false));
+}
+
+#[test]
+fn compact_status_and_mcp_evidence_are_separate() {
+    let hub = Arc::new(Mutex::new(sample()));
+    let full = agent::route(hub.clone(), json!({"client":"codex","op":"status"})).unwrap();
+    let compact = agent::route(
+        hub.clone(),
+        json!({"client":"codex","op":"status","args":{"compact":true}}),
+    )
+    .unwrap();
+    for k in [
+        "canDelegate",
+        "client",
+        "today",
+        "syncing",
+        "busy",
+        "version",
+    ] {
+        assert_eq!(compact[k], full[k])
+    }
+    for k in [
+        "version",
+        "controller",
+        "controllerModel",
+        "mcp",
+        "preferred",
+        "daily",
+        "reserve",
+    ] {
+        assert_eq!(compact["config"][k], full["config"][k])
+    }
+    assert!(compact.to_string().len() < full.to_string().len());
+    assert!(hub.lock().unwrap().last_mcp.is_none());
+    agent::route(
+        hub.clone(),
+        json!({"client":"editor","op":"status","mcpVersion":VERSION}),
+    )
+    .unwrap();
+    assert!(hub.lock().unwrap().last_mcp.is_none());
+    agent::route(
+        hub.clone(),
+        json!({"client":"codex","op":"status","mcpVersion":VERSION}),
+    )
+    .unwrap();
+    assert!(hub.lock().unwrap().last_mcp.is_some());
+}
+
+#[test]
+fn maintenance_requires_idle_and_blocks_new_dispatches() {
+    let hub = Arc::new(Mutex::new(sample()));
+    hub.lock().unwrap().busy = true;
+    assert!(api(hub.clone(), "/api/maintenance", "{}").is_err());
+    hub.lock().unwrap().busy = false;
+    api(hub.clone(), "/api/maintenance", "{}").unwrap();
+    assert!(hub.lock().unwrap().check(&job("grok"), true).is_err());
+    hub.lock().unwrap().maintenance_until = now() - 1;
+    assert!(hub.lock().unwrap().check(&job("grok"), true).is_ok());
+}
+
+#[test]
+fn grok_only_catalog_can_use_profile_and_requires_exact_ids() {
+    assert!(providers::profile_catalog(&["models"], ""));
+    assert!(!providers::profile_catalog(&["models"], "a prompt"));
+    assert!(!providers::profile_catalog(&["models", "--other"], ""));
+    assert!(!providers::profile_catalog(&["--verbatim"], ""));
+    assert!(!providers::profile_catalog(&["usage", "--json"], ""));
+    assert!(providers::grok_models(
+        "Default model: grok-4.7\nAvailable models:\n * default (default)\n - grok-4.7-alt"
+    )
+    .is_err());
+    assert!(providers::grok_models("default").is_err());
+    let ok =
+        providers::grok_models("Available models:\n * grok-4.7 (default)\n - grok-4.5\n - other")
+            .unwrap();
+    assert_eq!(ok.len(), 2);
+    assert_eq!(ok[0]["id"], "grok-4.7");
+}
+
+#[test]
+fn strict_policy_covers_batch_and_retains_controller_on_save() {
+    let mut h = sample();
+    h.probes["grok"]["billing"] = json!("unlimited");
+    let hub = Arc::new(Mutex::new(h));
+    let mut cfg = Config::default();
+    cfg.controller = "doubao".to_owned();
+    cfg.controller_model = providers::default_model("doubao").to_owned();
+    cfg.pricing.strict = true;
+    let saved = api(hub.clone(), "/api/config", &json!(cfg).to_string()).unwrap();
+    assert_eq!(saved["config"]["pricing"]["strict"], true);
+    assert_eq!(saved["providers"]["grok"]["manualReady"], false);
+    assert_eq!(saved["providers"]["grok"]["autoReady"], false);
+    assert!(api(hub.clone(), "/api/preview", &json!(job("grok")).to_string()).is_err());
+    let client = json!({"op":"batch","client":"doubao","clientModel":cfg.controller_model,"args":{"tasks":[
+        {"kind":"proof","worker":"grok","model":"grok-4.7","budget":"economy","source":"parallel fixture","request_id":"blocked","policyVersion":1}
+    ]}});
+    assert!(agent::route(hub.clone(), client).is_err());
+    let s = agent::route(
+        hub.clone(),
+        json!({"op":"status","client":"codex","args":{"compact":true}}),
+    )
+    .unwrap();
+    assert_eq!(s["canDelegate"], false);
+    assert_eq!(s["config"]["controller"], "doubao");
+    let h = hub.lock().unwrap();
+    assert_eq!(h.count().unwrap(), 0);
+    assert_eq!(h.efficiency().unwrap()["finished"], 0);
+}
+
+#[test]
+fn account_check_uses_only_its_own_control_response() {
+    let reply = |account: Value| {
+        json!({"type":"control_response","response":{"request_id":"hub-check","subtype":"success","response":{"account":account}}}).to_string()
+    };
+    assert_eq!(
+        providers::codebuddy_account_record(&reply(json!({"uid":"123"}))),
+        Some(true)
+    );
+    assert_eq!(
+        providers::codebuddy_account_record(&reply(Value::Null)),
+        Some(false)
+    );
+    assert_eq!(
+        providers::codebuddy_account_record(&reply(json!({"uid":""}))),
+        Some(false)
+    );
+    assert_eq!(
+        providers::codebuddy_account_record(
+            &reply(json!({"userId":"x"})).replace("hub-check", "other")
+        ),
+        None
+    );
+    assert_eq!(providers::codebuddy_account_record("not-json"), None);
+}

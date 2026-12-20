@@ -1,0 +1,12 @@
+[
+  {"case":"normal_decimal","estimate":1.25,"single":10,"spent":3.5,"daily":100,"unknown":0,"allow":true},
+  {"case":"touch_both_limits","estimate":10,"single":10,"spent":90,"daily":100,"unknown":0,"allow":true},
+  {"case":"over_single_0_01","estimate":10.01,"single":10,"spent":0,"daily":100,"unknown":0,"allow":false},
+  {"case":"over_daily_0_01","estimate":10,"single":10,"spent":90.01,"daily":100,"unknown":0,"allow":false},
+  {"case":"missing_single_limit","estimate":1,"single":0,"spent":0,"daily":100,"unknown":0,"allow":false},
+  {"case":"missing_daily_limit","estimate":1,"single":10,"spent":0,"daily":0,"unknown":0,"allow":false},
+  {"case":"unknown_estimate","estimate":null,"single":10,"spent":0,"daily":100,"unknown":0,"allow":false},
+  {"case":"unknown_tx_today","estimate":1,"single":10,"spent":0,"daily":100,"unknown":1,"allow":false},
+  {"case":"daily_exhausted","estimate":1,"single":10,"spent":100,"daily":100,"unknown":0,"allow":false},
+  {"case":"tiny_positive","estimate":0.0001,"single":1,"spent":0,"daily":1,"unknown":0,"allow":true}
+]

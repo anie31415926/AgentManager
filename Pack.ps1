@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
 try {
     $stage = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))
-    foreach ($file in @('AI-Hub.exe','Start.cmd','Stop.cmd','Connect-Codex.cmd','Setup.ps1','AGENTS.md','NOTICE.txt','QUICKSTART.md','README.md','skills/ai-hub/SKILL.md')) {
+    foreach ($file in @('AI-Hub.exe','Start.cmd','Stop.cmd','Connect-Codex.cmd','Repair-MCP.cmd','Repair-MCP.ps1','Setup.ps1','AGENTS.md','NOTICE.txt','QUICKSTART.md','README.md','TODO.md','skills/ai-hub/SKILL.md')) {
         $target = Join-Path $stage.FullName $file
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
         Copy-Item -LiteralPath $file -Destination $target

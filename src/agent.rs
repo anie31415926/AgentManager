@@ -60,6 +60,12 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
     let origin = format!("Agent:{client}");
     let model = req["clientModel"].as_str().unwrap_or_default();
     let args = req["args"].clone();
+    if req["mcpVersion"] == VERSION && matches!(client, "codex" | "workbuddy" | "doubao") {
+        let mut h = hub.lock().unwrap();
+        if h.check_controller(client, model).is_ok() {
+            h.last_mcp = Some((client.to_string(), model.to_string(), now()));
+        }
+    }
     match req["op"].as_str().unwrap_or_default() {
         "reflect" | "feedback" => {
             let h = hub.lock().unwrap();
@@ -72,15 +78,20 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
         }
         "status" | "doctor" => {
             let h = hub.lock().unwrap();
-            let mut v = h.state()?;
-            v.as_object_mut().unwrap().remove("jobs");
-            for id in IDS {
-                let p = &mut v["providers"][id];
-                p["modelCount"] = json!(p["models"].as_array().map_or(0, Vec::len));
-                if let Some(o) = p.as_object_mut() {
-                    o.remove("models");
+            let mut v = if req["op"] == "status" && args["compact"] == true {
+                h.compact_status()?
+            } else {
+                let mut v = h.state()?;
+                v.as_object_mut().unwrap().remove("jobs");
+                for id in IDS {
+                    let p = &mut v["providers"][id];
+                    p["modelCount"] = json!(p["models"].as_array().map_or(0, Vec::len));
+                    if let Some(o) = p.as_object_mut() {
+                        o.remove("models");
+                    }
                 }
-            }
+                v
+            };
             v["client"] = json!(client);
             v["clientModel"] = json!(model);
             v["canDelegate"] = json!(
@@ -238,11 +249,14 @@ fn ensure() -> Result<()> {
     Err("本地服务未启动，请检查 policy.json 或手动运行 AI-Hub.exe serve".into())
 }
 pub fn invoke(client: &str, model: &str, op: &str, args: Value) -> Result<Value> {
+    invoke_via(client, model, op, args, false)
+}
+pub fn invoke_via(client: &str, model: &str, op: &str, args: Value, mcp: bool) -> Result<Value> {
     ensure()?;
     let call = |op: &str, a: Value| {
         http(
             "agent",
-            json!({"client":client,"clientModel":model,"op":op,"args":a}),
+            json!({"client":client,"clientModel":model,"op":op,"args":a,"mcpVersion":mcp.then_some(VERSION)}),
         )
     };
     if matches!(
@@ -250,7 +264,7 @@ pub fn invoke(client: &str, model: &str, op: &str, args: Value) -> Result<Value>
         "dispatch" | "preview" | "models" | "batch" | "batch-preview"
     ) {
         for _ in 0..24 {
-            let s = call("status", json!({}))?;
+            let s = call("status", json!({"compact":true}))?;
             if s["syncing"] != true {
                 break;
             }
@@ -276,7 +290,7 @@ fn usage() {
     );
     println!("Batch: batch-preview | batch   Read up to three tasks as UTF-8 JSON on stdin");
     println!("Review: AI-Hub.exe [--client NAME] review ID accepted|edited|rejected|unrated");
-    println!("AI Hub {VERSION} (Windows x64)\nAI-Hub.exe [--client NAME] COMMAND\n  doctor | status | models WORKER | jobs | result ID [WAIT_SECONDS]\n  preview | dispatch        Read one UTF-8 JSON task on stdin\n  batch-preview | batch     Read UTF-8 JSON with tasks array on stdin\n  review ID VERDICT\n  mcp                       Start stdio MCP\n  mcp-config                Print MCP configuration for this location\n  export-policy             Print portable policy without manual balances\n  serve                     Run the dashboard on http://{ADDR}");
+    println!("AI Hub {VERSION} (Windows x64)\nAI-Hub.exe [--client NAME] COMMAND\n  doctor | status [--compact] | models WORKER | jobs | result ID [WAIT_SECONDS]\n  preview | dispatch        Read one UTF-8 JSON task on stdin\n  batch-preview | batch     Read UTF-8 JSON with tasks array on stdin\n  review ID VERDICT\n  mcp                       Start stdio MCP\n  mcp-config                Print MCP configuration for this location\n  export-policy             Print portable policy without manual balances\n  serve                     Run the dashboard on http://{ADDR}");
 }
 fn action(client: &str, model: &str, op: &str, rest: &[String]) -> Result<Value> {
     if !valid_name(client) {
@@ -300,6 +314,7 @@ fn action(client: &str, model: &str, op: &str, rest: &[String]) -> Result<Value>
             policy.portable();
             return Ok(json!(policy));
         }
+        "status" if rest == ["--compact"] => json!({"compact": true}),
         "doctor" | "status" | "jobs" | "feedback" => json!({}),
         "models" => json!({"worker":rest.first()}),
         "review" => {

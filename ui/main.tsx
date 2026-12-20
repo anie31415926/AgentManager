@@ -35,8 +35,10 @@ import {
   Settings2,
   Wallet,
   ChartNoAxesColumn,
+  HeartPulse,
 } from "lucide-react";
 import "./ui.css";
+import { Health, HealthStrip, accessLabel } from "./Health";
 
 const names = {
   codex: "Codex",
@@ -60,6 +62,7 @@ const nav = [
   ["Agent 接入", Plug],
   ["成本调度", Wallet],
   ["团队评分", ChartNoAxesColumn],
+  ["系统健康", HeartPulse],
 ];
 const kinds = {
   summary: "文本摘要",
@@ -145,22 +148,9 @@ const Logo = ({ id, size = 24 }) => (
   <img alt="" src={"/" + id + ".svg"} width={size} height={size} />
 );
 function Status({ id, p, lead = false }) {
-  const isOn = p.online,
-    label = !p.checked
-      ? "检测中"
-      : !isOn
-        ? id === "workbuddy"
-          ? "离线"
-          : "未连接"
-        : lead
-          ? "主控"
-          : id === "workbuddy"
-            ? p.verified
-              ? "已验证"
-              : "待验证"
-            : "在线";
+  const label = accessLabel(id,p,lead);
   return (
-    <span className={"status " + (isOn ? (lead ? "blue" : "green") : "")}>
+    <span className={"status " + (lead ? "blue" : p.autoReady ? "green" : p.online && id !== "codex" ? "caution" : "")}>
       <i />
       {label}
     </span>
@@ -253,7 +243,7 @@ function Stat({ id, d, open }) {
           : "暂无会话用量"
         : !p.online
           ? id === "workbuddy"
-            ? "未检测到 CodeBuddy CLI"
+            ? p.issue || "未检测到 CodeBuddy CLI"
             : "等待额度核验"
           : id === "workbuddy" && p.creditsToday != null
             ? "今日派单消耗 " + Number(p.creditsToday.toFixed(5)) + " 积分"
@@ -346,7 +336,7 @@ function Circuit({ d, edit, go }) {
                   "wire " +
                   (d.auto === id
                     ? "hot"
-                    : d.providers[id].ready
+                    : d.providers[id].autoReady
                       ? "available"
                       : "")
                 }
@@ -391,15 +381,7 @@ function Circuit({ d, edit, go }) {
                 <Logo id={id} size={21} />
                 {names[id]}
                 <small>
-                  {d.auto === id
-                    ? "优先"
-                    : !d.config.enabled[id]
-                      ? "关闭"
-                      : !d.providers[id].online
-                        ? "离线"
-                        : d.providers[id].ready
-                          ? "可用"
-                          : "受限"}
+                  {d.auto === id ? "优先" : !d.config.enabled[id] ? "关闭" : accessLabel(id,d.providers[id])}
                 </small>
               </button>
             ))}
@@ -806,7 +788,7 @@ function ModelInfo({ id, d, close, save }) {
                 ? "未读取到 CodeBuddy CLI 模型目录"
                 : p.verified
                   ? "默认模型最近一次调用成功"
-                  : "默认模型尚未通过调用验证，暂不自动派单"}
+                  : "默认模型待验证，需指定该模型完成一次获授权的任务。已确认的限免模型单独判断"}
               。调用可扣除通用积分，已上报消耗不代表账户余额。
             </p>
           )}
@@ -1117,6 +1099,16 @@ function Costs({ d, save }) {
             <Check />
             保存策略
           </button>
+        </div>
+        <div className="strict-box">
+          <div className="split">
+            <b><ShieldCheck size={17} /> 严格费用保护</b>
+            <Switch label="严格费用保护" value={!!p.strict} onChange={(strict) => change({ strict })} />
+          </div>
+          <small>开启后，Grok 须明确关闭超额计费。积分模型须有估价、单笔及每日上限，且当天没有未知账目。手动与自动派单都遵守，已确认限免单独判断。估价不能保证最终扣费。</small>
+          {p.strict && !["off","disabled"].includes(d.providers.grok.billing) && <p className="strict-note">当前 Grok 超额计费未确认关闭，严格模式下将跳过 Grok。</p>}
+          {p.strict && paidWorkers.some(id => !p.limits[id]?.daily || !p.limits[id]?.single) &&
+            <p className="strict-note">未配齐两项上限的平台将暂停积分调用。请在下方设置积分预算。</p>}
         </div>
         <div className="costGrid">
           <section>
@@ -1642,7 +1634,7 @@ function Library({ d, save, edit, show }) {
       <div className="libhead">
         <div>
           <b>{names[id]}</b>
-          <Status id={id} p={p} />
+          <Status id={id} p={p} lead={id === leadId(d)} />
           <small>
             {id === "workbuddy" && p.online
               ? "CodeBuddy CLI 目录"
@@ -1711,7 +1703,7 @@ function Composer({ d, close, submitted, report, initial }) {
       initial.idHint ||
         (d.auto
           ? "auto"
-          : workers.find((id) => d.providers[id].ready) || "auto"),
+          : workers.find((id) => d.providers[id].manualReady) || "auto"),
     ),
     [confirm, setConfirm] = useState(false),
     [sending, setSending] = useState(false);
@@ -3004,7 +2996,7 @@ function Connect({ d, report, go }) {
 }
 function App() {
   const [d, setData] = useState(null),
-    [tab, setTab] = useState(location.hash === "#scores" ? 7 : 0),
+    [tab, setTab] = useState(location.hash === "#health" ? 8 : location.hash === "#scores" ? 7 : 0),
     [modal, show] = useState(null),
     [msg, setMsg] = useState(""),
     [offline, setOffline] = useState(false),
@@ -3039,11 +3031,11 @@ function App() {
     }
   }
   function go(i) {
-    if (i === 7 || location.hash === "#scores")
+    if (i === 7 || i === 8 || ["#scores","#health"].includes(location.hash))
       window.history.replaceState(
         null,
         "",
-        i === 7 ? "#scores" : location.pathname,
+        i === 8 ? "#health" : i === 7 ? "#scores" : location.pathname,
       );
     setTab(i);
     setMenu(false);
@@ -3153,6 +3145,7 @@ function App() {
           )}
           {tab === 0 && (
             <>
+              <HealthStrip d={d} go={go} />
               <div className="stats">
                 {ids.map((id) => (
                   <Stat key={id} id={id} d={d} open={() => edit(id)} />
@@ -3172,6 +3165,7 @@ function App() {
           {tab === 5 && <Connect d={d} report={report} go={go} />}
           {tab === 6 && <Costs d={d} save={save} />}
           {tab === 7 && <Scores d={d} report={report} go={go} />}
+          {tab === 8 && <Health d={d} api={api} names={names} Logo={Logo} go={go} report={report} load={load} />}
         </div>
       </main>
       {modal?.id && <ModelInfo id={modal.id} d={d} close={close} save={save} />}

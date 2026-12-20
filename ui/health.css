@@ -1,0 +1,64 @@
+.health-view, .health-grid {
+  display:grid; gap:var(--space); min-width:0;
+  grid-template-columns:minmax(0, 1fr);
+}
+.health-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+.health-strip, .check-head, .check-panel h2, .check-row, .strict-box b, .health-node b, .maint > div {
+  display:flex; align-items:center; gap:10px;
+}
+.health-strip {
+  justify-content:space-between; flex-wrap:wrap;
+  padding:10px 16px; border-radius:8px; border:1px solid #dbe7e3;
+  background:linear-gradient(115deg, #eaf7f1 0, #fff 64%);
+}
+.health-strip button { color:var(--green); font-size:13px; font-weight:600; }
+.health-strip button:hover { text-decoration:underline; }
+.caution, .health-strip .caution, .strict-note { color:#965208; }
+.caution i { background:#d68a22; }
+.health-view small, .health-strip small {font-size:13px;line-height:1.6;}
+.check-head { gap:14px; padding:18px 22px; }
+.check-head h2 { margin-bottom:4px; }
+.check-head button, .check-panel h2 button { margin-left:auto; }
+.pulse-block { display:grid; place-items:center; border-radius:12px; color:var(--green); background:var(--tint); width:48px; height:48px; }
+.check-panel { padding:20px 22px; }
+.check-panel h2 { margin-bottom:14px; }
+.check-panel h2 > svg { width:19px; color:var(--green); }
+.check-row, .health-node { min-height:42px; border-top:1px solid #edf0f2; padding:10px 0; font-size:13px; }
+.check-row strong { margin-left:auto; text-align:right; font-weight:550; overflow-wrap:anywhere; }
+.check-row span { flex:none; }
+.pending-icon {color:var(--muted);}
+.check-panel > small {display:block; margin-top:8px;}
+.health-node { display:grid; align-items:center; gap:8px; grid-template-columns:1.1fr 1fr .8fr .8fr 1.8fr; }
+.health-node.labels {color:var(--muted); font-size:12px; min-height:32px; padding:0; border:0;}
+.health-node b {gap:7px;}
+.health-metrics {display:grid;grid-template-columns:repeat(5,1fr);gap:12px; margin-bottom:14px;}
+.health-metrics div {background:var(--bg); border-radius:7px; padding:14px;}
+.health-metrics b {display:block;font-size:20px; margin-top:7px;}
+.maint code {overflow-wrap:anywhere; font-size:13px;}
+.maint > div {margin-top:14px; flex-wrap:wrap;}
+.copy-action {border:1px solid var(--line); padding:8px 10px;border-radius:6px; font-size:13px;}
+.copy-action:hover {background:var(--tint);color:var(--green);}
+.strict-box {background:#f2f7f6; margin:0 20px 20px; padding:14px 16px; border-radius:8px;}
+.strict-box .split {margin-bottom:7px;}
+.strict-box b {color:var(--green);gap:6px;}
+.strict-note {font-size:13px; margin-top:6px;}
+.health-spin {animation:health-spin 1s linear infinite;}
+@keyframes health-spin {to {transform:rotate(360deg)}}
+@media(max-width:900px){
+  .health-grid {grid-template-columns:minmax(0,1fr);}
+  .health-metrics { grid-template-columns:repeat(3,1fr); }
+}
+@media(max-width:700px){
+  .pulse-block, .health-node.labels { display:none; }
+  .check-panel,.check-head {padding:15px;}
+  .health-node {grid-template-columns:1fr 1fr; gap:9px;}
+  .health-node span:nth-child(3)::before {content:"指定 · ";}
+  .health-node span:nth-child(4)::before {content:"自动 · ";}
+  .health-node span:last-child {grid-column:1/-1;}
+  .health-metrics {grid-template-columns:repeat(2,1fr);}
+  .health-metrics div {padding:10px;}
+  .check-panel h2 {flex-wrap:wrap;}
+  .health-strip {gap:6px;}
+  .check-head button {padding:0 9px;flex:none;}
+  .health-view small,.health-strip small {font-size:12px;}
+}

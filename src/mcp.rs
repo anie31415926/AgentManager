@@ -22,7 +22,7 @@ fn tools() -> Value {
     input["source"] = json!({"type":"string","minLength":1,"maxLength":6000});
     input["request_id"] = json!({"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$","description":"Unique per task and client. Reusing a key returns the original job, never a new submission."});
     json!({"tools":[
-        spec("status","Read live provider health, quota, sync state and routing policy.",json!({}),json!([])),
+        spec("status","Check controller and quotas. Prefer compact=true before preview. Omit for detailed policy.",json!({"compact":{"type":"boolean"}}),json!([])),
         spec("models","Read a provider's exact model IDs and reasoning options. An offline snapshot does not establish access.",json!({"worker":{"type":"string","enum":["grok","doubao","workbuddy"]}}),json!(["worker"])),
         preview,
         batch_preview,
@@ -61,7 +61,7 @@ fn tool(client: &str, model: &str, p: &Value) -> Result<Value> {
     if op == "dispatch" && args.get("request_id").is_none() {
         return Err("请提供唯一 request_id".into());
     }
-    agent::invoke(
+    agent::invoke_via(
         client,
         model,
         if op == "batch_preview" {
@@ -70,6 +70,7 @@ fn tool(client: &str, model: &str, p: &Value) -> Result<Value> {
             op
         },
         args,
+        true,
     )
 }
 pub fn serve(client: &str, model: &str) -> Result<()> {
@@ -84,7 +85,7 @@ pub fn serve(client: &str, model: &str) -> Result<()> {
                     Some(s @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => s,
                     _ => "2025-06-18",
                 };
-                json!({"protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":"ai-hub","version":VERSION},"instructions":"Proactively consider AI Hub for substantial, verifiable, authorized public text or synthetic fixtures. Skip trivial or sensitive work. Check hub_status first. Only dispatch if canDelegate and your session matches config.controller and config.controllerModel. Never change identities. Preview before dispatch. Check reviews30d, choose a small first task, inspect results independently and record adoption with hub_review. Keep planning, visuals, core logic and sign-off with the selected controller. No re-delegation."})
+                json!({"protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":"ai-hub","version":VERSION},"instructions":"Proactively consider AI Hub for substantial, verifiable, authorized public text or synthetic fixtures. Skip trivial or sensitive work. Check hub_status with compact=true first. Only dispatch if canDelegate and your session matches config.controller and config.controllerModel. Never change identities. Preview before dispatch. Check reviews30d, choose a small first task, inspect results independently and record adoption with hub_review. Keep planning, visuals, core logic and sign-off with the selected controller. No re-delegation."})
             }
             "ping" => json!({}),
             "tools/list" => tools(),

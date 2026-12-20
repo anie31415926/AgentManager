@@ -69,6 +69,7 @@ function Connect-Hub {
 Push-Location -LiteralPath $PSScriptRoot
 try {
     if ($Build -and !(Test-Path -LiteralPath $exe)) {
+        if (Test-Path -LiteralPath '.\BuildEnv.local.ps1') { . .\BuildEnv.local.ps1 }
         npm.cmd ci
         if ($LASTEXITCODE) { throw 'npm ci failed' }
         npm.cmd run build

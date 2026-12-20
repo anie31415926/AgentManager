@@ -12,6 +12,8 @@ use std::{
 };
 use tiny_http::{Header, Request, Response, Server};
 mod agent;
+mod fingerprint;
+mod health;
 mod mcp;
 mod providers;
 #[cfg(not(test))]
@@ -177,6 +179,9 @@ struct Hub {
     syncing: bool,
     busy: bool,
     updated: i64,
+    // Volatile evidence only. A registration or a CLI probe is not an MCP call.
+    last_mcp: Option<(String, String, i64)>,
+    maintenance_until: i64,
 }
 type Shared = Arc<Mutex<Hub>>;
 impl Hub {
@@ -212,6 +217,8 @@ impl Hub {
             syncing: false,
             busy: false,
             updated: 0,
+            last_mcp: None,
+            maintenance_until: 0,
         })
     }
     fn count(&self) -> Result<u32> {
@@ -411,8 +418,8 @@ impl Hub {
         }
         Ok(())
     }
-    fn auto(&self, engineering: bool) -> Option<&'static str> {
-        let job = Job {
+    fn sample_job(engineering: bool) -> Job {
+        Job {
             worker: "auto".into(),
             kind: if engineering { "tests" } else { "summary" }.into(),
             source: String::new(),
@@ -422,19 +429,34 @@ impl Hub {
             expected: None,
             policy_version: None,
             budget: None,
-        };
-        let plan = self.plan(&job, false, &[]).ok()?;
+        }
+    }
+    fn auto(&self, engineering: bool) -> Option<&'static str> {
+        if self.count().ok()? >= self.config.daily {
+            return None;
+        }
+        let plan = self.plan(&Self::sample_job(engineering), false, &[]).ok()?;
         IDS.iter().copied().find(|id| *id == plan.worker)
     }
     fn state(&self) -> Result<Value> {
         let mut p = json!({});
+        let today = self.count()?;
         for id in IDS {
             p[id] = self.info(id);
             p[id]["flash"] = json!(providers::default_model(id));
-            p[id]["ready"] = json!(
-                self.eligible(id, true)
-                    && p[id]["calls"].as_u64().unwrap_or(100) < self.config.caps[id] as u64
-            )
+            if id != "codex" {
+                let (manual, automatic) = self.summary_access(id, today);
+                // A different, explicitly selected model may still be affordable.
+                p[id]["ready"] = json!(
+                    today < self.config.daily
+                        && self.eligible(id, true)
+                        && p[id]["calls"].as_u64().unwrap_or(100) < self.config.caps[id] as u64
+                );
+                p[id]["manualReady"] = json!(manual);
+                p[id]["autoReady"] = json!(automatic);
+            } else {
+                p[id]["ready"] = json!(false);
+            }
         }
         let mut stmt=self.db.prepare("SELECT id,time,origin,worker,kind,size,state,elapsed,tokens,model,label,effort,verdict,reviewer FROM jobs LEFT JOIN runs ON jobs.id=runs.job LEFT JOIN reviews ON jobs.id=reviews.job ORDER BY id DESC LIMIT 300")?;
         let jobs=stmt.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"at":r.get::<_,i64>(1)?,"origin":r.get::<_,String>(2)?,
@@ -442,8 +464,8 @@ impl Hub {
         "elapsed":r.get::<_,i64>(7)?,"tokens":r.get::<_,Option<i64>>(8)?,"model":r.get::<_,Option<String>>(9)?,"label":r.get::<_,Option<String>>(10)?,"effort":r.get::<_,Option<String>>(11)?,
         "verdict":r.get::<_,Option<String>>(12)?,"reviewer":r.get::<_,Option<String>>(13)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(
-            json!({"providers":p,"controller":self.controller(),"auto":self.auto(false),"engineeringAuto":self.auto(true),"engineeringReady":providers::engineering_ready(),"config":self.config,"busy":self.busy,"syncing":self.syncing,"costs":self.costs()?,
-            "updated":self.updated,"today":self.count()?,"jobs":jobs}),
+            json!({"version":VERSION,"lastMcp":self.last_controller_call(),"providers":p,"controller":self.controller(),"auto":self.auto(false),"engineeringAuto":self.auto(true),"engineeringReady":providers::engineering_ready(),"config":self.config,"busy":self.busy,"syncing":self.syncing,"costs":self.costs()?,
+            "updated":self.updated,"today":today,"jobs":jobs}),
         )
     }
     fn result(&self, id: i64, owner: Option<&str>) -> Result<Value> {
@@ -465,6 +487,9 @@ impl Hub {
         }
         if job.engineering() && !providers::engineering_ready() {
             return Err("未检测到 Node.js，无法归档工程候选".into());
+        }
+        if self.maintenance_until > now() {
+            return Err("本机维护中，请稍后重试".into());
         }
         if self.busy || self.syncing {
             return Err("正在执行或同步，请稍后再试".into());
@@ -490,7 +515,7 @@ impl Hub {
 fn refresh(hub: Shared) {
     {
         let mut h = hub.lock().unwrap();
-        if h.syncing || h.busy {
+        if h.syncing || h.busy || h.maintenance_until > now() {
             return;
         }
         h.syncing = true;
@@ -662,7 +687,10 @@ fn run_job(hub: Shared, key: i64, job: Job, plan: routing::Plan) {
             let mut h = hub.lock().unwrap();
             h.observe(&worker, v);
             h.model(&worker, &job)?;
-            if !h.eligible(&worker, consent) || (model == routing::FREE && !h.free_active()) {
+            if !h.eligible(&worker, consent)
+                || (model == routing::FREE && !h.free_active())
+                || (worker == "grok" && !h.config.pricing.grok_guard(&h.probes["grok"]))
+            {
                 return Err("派单前复查未通过，未发送正文".into());
             }
             if h.config.manual.contains_key(&worker) {
@@ -769,6 +797,16 @@ fn run_job(hub: Shared, key: i64, job: Job, plan: routing::Plan) {
 }
 fn api(hub: Shared, path: &str, body: &str) -> Result<Value> {
     match path {
+        "/api/health" => health::check(&hub),
+        "/api/account" => Ok(json!({"hasAccount":providers::codebuddy_account(),"checked":now()})),
+        "/api/maintenance" => {
+            let mut h = hub.lock().unwrap();
+            if h.busy || h.syncing || h.maintenance_until > now() {
+                return Err("服务忙，请稍后再试".into());
+            }
+            h.maintenance_until = now() + 30;
+            Ok(json!({"idle":true}))
+        }
         "/api/identity" => Ok(agent::identity()),
         "/api/agent" => agent::route(hub, serde_json::from_str(body)?),
         "/api/connection" => Ok(agent::connection()),
@@ -796,6 +834,9 @@ fn api(hub: Shared, path: &str, body: &str) -> Result<Value> {
                 return Err("设置超出允许范围".into());
             }
             let mut h = hub.lock().unwrap();
+            if h.maintenance_until > now() {
+                return Err("维护中，请稍后重试".into());
+            }
             if h.config.version != cfg.version {
                 return Err("策略已更新，请刷新页面后重试".into());
             }
