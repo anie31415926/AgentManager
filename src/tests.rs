@@ -415,6 +415,138 @@ fn sample() -> Hub {
     h
 }
 #[test]
+fn antigravity_preserves_manual_only_until_opt_in() {
+    let mut h = sample();
+    let id = "antigravity";
+    let mut j = job(id);
+    assert!(h.plan(&j, false, &[]).is_err());
+    j.confirm = true;
+    let p = h.plan(&j, false, &[]).unwrap();
+    assert_eq!(p.price_source, "subscription");
+    assert_eq!(p.estimate, None);
+    assert!(h.plan(&j, true, &[]).is_err());
+    h.config.codex_trial = true;
+    assert!(h.plan(&j, true, &[]).is_err());
+    for other in ["doubao", "workbuddy", "grok"] {
+        h.config.enabled.insert(other.into(), false);
+    }
+    assert!(h.auto(false).is_none());
+    assert!(h.suggest("summary", true).is_none());
+    j.budget = Some(Budget::Free);
+    assert!(h.plan(&j, false, &[]).is_err());
+    j.budget = None;
+    for left in [Value::Null, json!(h.config.reserve), json!(0)] {
+        h.probes[id]["left"] = left;
+        assert!(h.plan(&j, false, &[]).is_err());
+    }
+    h.config.controller = id.into();
+    assert!(!h.config.valid());
+}
+
+#[test]
+fn antigravity_preference_and_trial_use_the_configured_model() {
+    let mut h = sample();
+    let id = "antigravity";
+    let model = "gemini-4-hydrogen-high";
+    h.probes[id]["models"] = json!([{"id":model},{"id":providers::default_model(id)}]);
+    h.config.models.insert(id.into(), model.into());
+    h.config.codex_trial = true;
+    h.config.credits = false;
+    let hub = Arc::new(Mutex::new(h));
+    let ask = |op: &str, args: Value| {
+        agent::route(hub.clone(), json!({"op":op,"client":"codex","args":args}))
+    };
+    let status = ask("status", json!({})).unwrap();
+    assert_eq!(status["providers"][id]["ready"], false);
+    let mut cfg = status["config"].clone();
+    cfg["antigravityAuto"] = json!(true);
+    cfg["preferred"] = json!(id);
+    let state = api(hub.clone(), "/api/config", &cfg.to_string()).unwrap();
+    assert_eq!(state["auto"], id);
+    let status = ask("status", json!({})).unwrap();
+    assert_eq!(status["providers"][id]["ready"], true);
+    assert_eq!(status["fixturesAuto"], id);
+    let p = ask("preview", json!({"kind":"extract"})).unwrap();
+    assert_eq!(p["worker"], id);
+    assert_eq!(p["model"], model);
+    assert_eq!(p["sent"], false);
+    assert_eq!(p["priceSource"], "subscription");
+    assert!(p["reason"].as_str().unwrap().contains("首选 Antigravity"));
+    assert!(ask(
+        "preview",
+        json!({"kind":"extract","worker":id,"model":model})
+    )
+    .is_ok());
+    assert!(ask(
+        "preview",
+        json!({"kind":"extract","worker":id,"model":providers::default_model(id)})
+    )
+    .is_err());
+    for kind in ["tests", "annotate"] {
+        assert!(ask("preview", json!({"kind":kind,"worker":id})).is_err());
+    }
+    let h = hub.lock().unwrap();
+    assert_eq!(h.count().unwrap(), 0);
+    let mut export = h.config.clone();
+    export.portable();
+    assert!(!export.antigravity_auto && export.preferred.is_none());
+}
+
+#[test]
+fn antigravity_auto_respects_quota_caps_pins_and_fallback() {
+    let mut h = sample();
+    let id = "antigravity";
+    h.config.antigravity_auto = true;
+    let mut j = job("auto");
+    assert_eq!(h.auto(false), Some("doubao"));
+    assert_eq!(
+        h.plan(
+            &j,
+            true,
+            &["doubao".into(), "workbuddy".into(), "grok".into()]
+        )
+        .unwrap()
+        .worker,
+        id
+    );
+    h.config.preferred = Some(id.into());
+    for tier in [Budget::Economy, Budget::Balanced, Budget::Quality] {
+        j.budget = Some(tier);
+        assert_eq!(h.plan(&j, true, &[]).unwrap().worker, id);
+    }
+    assert_eq!(h.choose(&job("doubao"), true).unwrap(), "doubao");
+    j.budget = Some(Budget::Free);
+    assert!(h.plan(&j, true, &[]).is_err());
+    let healthy = h.probes[id].clone();
+    for (field, value) in [
+        ("left", Value::Null),
+        ("left", json!(h.config.reserve)),
+        ("online", json!(false)),
+        ("checked", json!(now() - 661)),
+        ("reset", json!(now() - 1)),
+        ("models", json!([])),
+    ] {
+        h.probes[id] = healthy.clone();
+        h.probes[id][field] = value;
+        let fallback = h.plan(&job("auto"), true, &[]).unwrap();
+        assert_ne!(fallback.worker, id);
+        assert!(fallback.reason.contains("首选 Antigravity 不符合"));
+        assert!(h.plan(&job(id), true, &[]).is_err());
+    }
+    h.probes[id] = healthy;
+    h.config.enabled.insert(id.into(), false);
+    assert_ne!(h.auto(false), Some(id));
+    h.config.enabled.insert(id.into(), true);
+    h.config.caps.insert(id.into(), 1);
+    h.db.execute(
+        "INSERT INTO jobs(day,worker,state) VALUES(?,'antigravity','done')",
+        [today()],
+    )
+    .unwrap();
+    assert_ne!(h.auto(false), Some(id));
+}
+
+#[test]
 fn history_and_stale_readings() {
     let mut h = sample();
     h.observe(
@@ -886,9 +1018,13 @@ fn legacy_scores_and_settings_keep_their_owner() {
     db.execute_batch("CREATE TABLE codex_work(id INTEGER PRIMARY KEY AUTOINCREMENT,ref TEXT UNIQUE,day TEXT,at INTEGER,title TEXT,reflection TEXT,rating TEXT,revision INTEGER DEFAULT 0);
         CREATE TABLE settings(id INTEGER PRIMARY KEY,data TEXT);").unwrap();
     let mut old = json!(Config::default());
-    for k in ["controller", "controllerModel"] {
+    for k in ["controller", "controllerModel", "antigravityAuto"] {
         old.as_object_mut().unwrap().remove(k);
     }
+    for k in ["caps", "models", "enabled"] {
+        old[k].as_object_mut().unwrap().remove("antigravity");
+    }
+    old["caps"]["doubao"] = json!(7);
     db.execute("INSERT INTO settings VALUES(1,?)", [old.to_string()])
         .unwrap();
     let r = json!({"quality":4,"fit":5,"efficiency":3,"note":"example"});
@@ -899,6 +1035,12 @@ fn legacy_scores_and_settings_keep_their_owner() {
     .unwrap();
     let mut h = Hub::open(db).unwrap();
     assert_eq!(h.controller(), "codex");
+    assert_eq!(h.config.caps["doubao"], 7);
+    assert!(!h.config.antigravity_auto);
+    assert_eq!(
+        h.config.models["antigravity"],
+        providers::default_model("antigravity")
+    );
     assert_eq!(h.feedback().unwrap()["feedback"][0]["title"], "Legacy");
     h.config.controller = "doubao".into();
     let entry =

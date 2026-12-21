@@ -12,7 +12,7 @@ fn tools() -> Value {
         "kind":{"type":"string","enum":KINDS},
         "budget":{"type":"string","enum":["free","economy","balanced","quality"],"description":"Free only fails closed. Omit for configured default. Higher tiers never grant spending permission."},
         "policyVersion":{"type":"integer","minimum":0},
-        "worker":{"type":"string","enum":["auto","grok","doubao","workbuddy"],"default":"auto"},
+        "worker":{"type":"string","enum":["auto","grok","doubao","workbuddy","antigravity"],"default":"auto"},
         "model":{"type":"string","description":"Exact ID from hub_models, omit for saved default"},
         "effort":{"type":"string","description":"Doubao only, from the selected model's efforts"}
     });
@@ -24,7 +24,7 @@ fn tools() -> Value {
     input["request_id"] = json!({"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$","description":"Unique per task and client. Reusing a key returns the original job, never a new submission."});
     json!({"tools":[
         spec("status","Read live provider health, quota, sync state and routing policy.",json!({}),json!([])),
-        spec("models","Read a provider's exact model IDs and reasoning options. An offline snapshot does not establish access.",json!({"worker":{"type":"string","enum":["grok","doubao","workbuddy"]}}),json!(["worker"])),
+        spec("models","Read exact model IDs and reasoning options. Catalogs do not establish access. Antigravity requires antigravityAuto and the configured default model.",json!({"worker":{"type":"string","enum":&IDS[1..]}}),json!(["worker"])),
         preview,
         batch_preview,
         spec("batch","Submit independent authorized tasks with the exact routes from hub_batch_preview. Up to one per provider. Never replay a partial batch.",group(input.clone(),json!(["kind","source","request_id","worker","model","budget","policyVersion"])),json!(["tasks"])),

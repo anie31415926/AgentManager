@@ -25,7 +25,7 @@ use routing::{Budget, Pricing};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const ADDR: &str = "127.0.0.1:19427";
-const IDS: [&str; 4] = ["codex", "grok", "doubao", "workbuddy"];
+const IDS: [&str; 5] = ["codex", "grok", "doubao", "workbuddy", "antigravity"];
 const KINDS: [&str; 7] = [
     "summary",
     "extract",
@@ -62,6 +62,8 @@ struct Estimate {
 struct Config {
     #[serde(default, rename = "codexTrial")]
     codex_trial: bool,
+    #[serde(default, rename = "antigravityAuto")]
+    antigravity_auto: bool,
     #[serde(default = "default_controller")]
     controller: String,
     #[serde(default, rename = "controllerModel")]
@@ -92,6 +94,7 @@ impl Default for Config {
         Self {
             controller: default_controller(),
             codex_trial: false,
+            antigravity_auto: false,
             controller_model: String::new(),
             pricing: Pricing::default(),
             version: 0,
@@ -109,8 +112,22 @@ impl Default for Config {
     }
 }
 impl Config {
+    fn upgrade(&mut self) {
+        // Pre-0.5.3 policies have no Antigravity entries. Preserve all previous choices.
+        let id = "antigravity";
+        if !self.caps.contains_key(id) && !self.enabled.contains_key(id) {
+            self.caps.insert(id.into(), 10);
+            self.enabled.insert(id.into(), true);
+            self.models
+                .insert(id.into(), providers::default_model(id).into());
+        }
+    }
     fn portable(&mut self) {
         self.codex_trial = false;
+        self.antigravity_auto = false;
+        if self.preferred.as_deref() == Some("antigravity") {
+            self.preferred = None;
+        }
         self.version = 0;
         self.manual.clear();
         self.pricing.portable();
@@ -219,13 +236,14 @@ impl Hub {
         CREATE INDEX IF NOT EXISTS jobs_day_worker ON jobs(day,worker);
         UPDATE jobs SET state='failed',result='服务中断，未自动重试' WHERE state='running'")?;
         scores::migrate(&db)?;
-        let config = match db.query_row("SELECT data FROM settings WHERE id=1", [], |r| {
+        let mut config = match db.query_row("SELECT data FROM settings WHERE id=1", [], |r| {
             r.get::<_, String>(0)
         }) {
             Ok(s) => serde_json::from_str::<Config>(&s)?,
             Err(rusqlite::Error::QueryReturnedNoRows) => Config::default(),
             Err(e) => return Err(e.into()),
         };
+        config.upgrade();
         if !config.valid() {
             return Err("本地策略异常，服务未启动".into());
         }
@@ -332,6 +350,13 @@ impl Hub {
     }
     fn info(&self, id: &str) -> Value {
         let mut v = self.probes.get(id).cloned().unwrap_or_else(|| json!({}));
+        if id == "antigravity" {
+            v["manualOnly"] = json!(!self.config.antigravity_auto);
+            v["verified"] = json!(self.db.query_row(
+                "SELECT state='done' FROM jobs JOIN runs ON runs.job=jobs.id WHERE worker=? AND model=? AND state!='running' ORDER BY jobs.id DESC LIMIT 1",
+                params![id, self.config.models[id]], |r| r.get::<_,bool>(0)
+            ).unwrap_or(false));
+        }
         if id == "workbuddy" && v["transport"] == "codebuddy-cli" {
             v["verified"] = json!(self.verified_model(&self.config.models[id]));
             v["creditsToday"]=json!(self.db.query_row("SELECT sum(credits) FROM codebuddy_usage JOIN jobs ON jobs.id=codebuddy_usage.job WHERE day=?", [today()],|r| r.get::<_,Option<f64>>(0)).unwrap_or(None));
@@ -372,7 +397,7 @@ impl Hub {
         }
         match v["left"].as_f64() {
             Some(n) => n > self.config.reserve as f64,
-            None => manual_confirmation && id != "grok",
+            None => manual_confirmation && !matches!(id, "grok" | "antigravity"),
         }
     }
     fn credits_allowed(&self, id: &str, model: &str) -> bool {
@@ -670,7 +695,9 @@ fn submit(
     h.busy = true;
     drop(h);
     thread::spawn(move || {
-        let sync = work.iter().any(|(_, _, p)| p.worker == "grok");
+        let sync = work
+            .iter()
+            .any(|(_, _, p)| matches!(p.worker.as_str(), "grok" | "antigravity"));
         thread::scope(|scope| {
             for (key, job, plan) in work {
                 let h = hub.clone();
@@ -786,8 +813,8 @@ fn run_job(hub: Shared, key: i64, job: Job, plan: routing::Plan) {
     {
         eprintln!("结果保存失败")
     }
-    if worker == "grok" {
-        h.probes["grok"]["checked"] = json!(0);
+    if matches!(worker.as_str(), "grok" | "antigravity") {
+        h.probes[&worker]["checked"] = json!(0);
     }
     if model == routing::FREE && (usage != Some(Some(0.)) || state != "done") {
         if usage.flatten().is_none() {
@@ -917,6 +944,10 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
             include_str!("../static/workbuddy-color.svg"),
         ),
         "/grok.svg" => ("image/svg+xml", include_str!("../static/grok.svg")),
+        "/antigravity.svg" => (
+            "image/svg+xml",
+            include_str!("../static/antigravity-color.svg"),
+        ),
         _ => return None,
     })
 }

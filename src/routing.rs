@@ -191,11 +191,32 @@ impl Hub {
         if job.worker == self.controller() {
             return Err("主控不能向自己派单".into());
         }
+        let manual = !agent && !auto && job.confirm;
         let mut choices = Vec::new();
         let mut last_error = "没有符合当前档位、额度与权限的模型";
         for &id in &IDS[1..] {
             if (!auto && job.worker != id) || occupied.iter().any(|x| x == id) {
                 continue;
+            }
+            // The effort is part of the agy slug. Only the saved model is approved
+            // for automatic selection and pinned Agent submissions.
+            if id == "antigravity" && !manual {
+                if !self.config.antigravity_auto {
+                    if !auto {
+                        return Err("Antigravity 自动调度未开启，请在工作台逐单确认".into());
+                    }
+                    continue;
+                }
+                if job
+                    .model
+                    .as_ref()
+                    .is_some_and(|m| *m != self.config.models[id])
+                {
+                    if !auto {
+                        return Err("Antigravity 自动调度仅限策略中的默认模型".into());
+                    }
+                    continue;
+                }
             }
             if trial && !self.trial_worker(id) {
                 last_error = "Grok 超额计费未确认关闭，不参与 Codex 经济试派";
@@ -253,12 +274,12 @@ impl Hub {
                 {
                     continue;
                 }
-                let manual = !agent && !auto && job.confirm;
                 let rate = prices
                     .rates
                     .iter()
                     .find(|r| r.worker == id && r.model == model && r.effort == effort);
-                let premium = id != "grok"
+                let subscription = matches!(id, "grok" | "antigravity");
+                let premium = !subscription
                     && !free
                     && (model != providers::default_model(id) || !matches!(effort, "" | "low"));
                 let approved = matches!(tier, Budget::Balanced | Budget::Quality)
@@ -267,7 +288,7 @@ impl Hub {
                     last_error = "高价或未知档位需要授权价格档案与均衡/质量档";
                     continue;
                 }
-                if trial && (premium || (!free && id != "grok" && !self.config.credits)) {
+                if trial && (premium || (!free && !subscription && !self.config.credits)) {
                     continue;
                 }
                 if (auto || trial)
@@ -291,7 +312,7 @@ impl Hub {
                     params![id,model,effort,job.kind,now()-30*86400], |r|Ok((r.get(0)?,r.get(1)?)))?;
                 let (estimate, source) = if free {
                     (Some(0.), "promotion")
-                } else if id == "grok" {
+                } else if subscription {
                     (None, "subscription")
                 } else if let Some(r) = rate {
                     let price = r.base * r.multiplier;
@@ -337,7 +358,7 @@ impl Hub {
                 let fit = rate.is_some_and(|r| r.strengths.contains(&job.kind));
                 let left = p["left"].as_f64().unwrap_or_default();
                 let tie = match self.config.mode.as_str() {
-                    "daily" if !job.engineering() && id != "grok" => 2. - calls as f64 / 100.,
+                    "daily" if !job.engineering() && !subscription => 2. - calls as f64 / 100.,
                     "balance" => left / 100.,
                     _ => {
                         left / 100.
@@ -362,7 +383,7 @@ impl Hub {
                 };
                 let penalty = if free {
                     0.
-                } else if id == "grok" {
+                } else if subscription {
                     3.
                 } else {
                     relative + if premium { 1. } else { 0. }
@@ -377,7 +398,7 @@ impl Hub {
                         Budget::Economy => {
                             (if free {
                                 100.
-                            } else if id == "grok" {
+                            } else if subscription {
                                 -50.
                             } else {
                                 0.
@@ -391,6 +412,8 @@ impl Hub {
                     };
                 let cost = if free {
                     "限免已手动确认"
+                } else if id == "antigravity" {
+                    "共享额度 · 禁用额外 AI 积分"
                 } else if id == "grok" {
                     "订阅额度"
                 } else if premium {
@@ -405,6 +428,7 @@ impl Hub {
                 if let Some(target) = preferred {
                     let name = match target {
                         "grok" => "Grok",
+                        "antigravity" => "Antigravity",
                         "workbuddy" => "WorkBuddy",
                         _ => "豆包",
                     };
@@ -416,7 +440,7 @@ impl Hub {
                         reason.push(format!("首选 {name} 不符合本次条件"));
                     }
                 }
-                if id == "grok" {
+                if subscription {
                     reason.push(format!("剩余 {left:.1}% · 保护线 {}%", self.config.reserve));
                     if p["billing"] == "unlimited" {
                         reason.push("平台超额计费不限额".into());
@@ -448,7 +472,7 @@ impl Hub {
                         format!("{cost:.3}")
                     };
                     reason.push(format!("{basis} {amount} {unit}"))
-                } else if id != "grok" {
+                } else if !subscription {
                     reason.push("价格未知".into())
                 }
                 choices.push(Plan {

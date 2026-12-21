@@ -1,4 +1,5 @@
 use super::*;
+mod antigravity;
 use chrono::DateTime;
 use std::{
     io::{Read, Seek, SeekFrom, Write},
@@ -11,6 +12,11 @@ fn local(rel: &str) -> PathBuf {
 }
 fn executable(name: &str) -> Option<PathBuf> {
     let (key, file, mut candidates) = match name {
+        "antigravity" => (
+            "AI_HUB_ANTIGRAVITY",
+            "agy.exe",
+            vec![local("agy/bin/agy.exe")],
+        ),
         "grok" => (
             "AI_HUB_GROK",
             "grok.exe",
@@ -61,6 +67,7 @@ fn codebuddy_entry() -> Option<PathBuf> {
 }
 pub fn diagnostics() -> Value {
     json!({"grokCli":executable("grok").is_some(),"doubaoCli":executable("doubao").is_some(),
+      "antigravityCli":executable("antigravity").is_some(),"antigravityPath":executable("antigravity"),
       "doubaoPath":executable("doubao"),"nodePath":executable("workbuddy"),"codebuddyPath":codebuddy_entry(),
       "node":executable("collector").is_some(),"codebuddyCli":codebuddy_entry().is_some() && executable("workbuddy").is_some(),
       "collector":if env::var_os("AI_HUB_AGENTDISPATCH").is_some() {"AgentDispatch"} else {"embedded"},"system":env::consts::OS})
@@ -107,6 +114,21 @@ fn run(name: &str, args: &[&str], input: &str, secs: u64) -> Result<String> {
     fs::create_dir(&dir)?;
     let result = (|| -> Result<String> {
         let mut cmd = Command::new(path);
+        if name == "antigravity" {
+            // Use Windows account login, not the user's workspace, API keys, hooks or MCP config.
+            let profile = PathBuf::from(env::var_os("USERPROFILE").ok_or("无用户目录")?);
+            let home = antigravity::worker_home(&dir, &profile)?;
+            cmd.env("USERPROFILE", &home).env("HOME", &home);
+            for (key, _) in env::vars_os() {
+                let k = key.to_string_lossy().to_ascii_uppercase();
+                if ["GEMINI_", "GOOGLE_", "ANTIGRAVITY_", "AGY_"]
+                    .iter()
+                    .any(|prefix| k.starts_with(prefix))
+                {
+                    cmd.env_remove(key);
+                }
+            }
+        }
         if name == "workbuddy" {
             cmd.arg(codebuddy_entry().ok_or("找不到官方 CodeBuddy CLI")?);
             // Use the CLI's own interactive login, not a shell's third-party API settings.
@@ -179,6 +201,10 @@ fn run(name: &str, args: &[&str], input: &str, secs: u64) -> Result<String> {
         loop {
             if let Some(status) = p.try_wait()? {
                 if !status.success() {
+                    if name == "antigravity" && !input.is_empty() {
+                        let raw = rx.recv_timeout(Duration::from_secs(3))?;
+                        return Err(antigravity::failure(&raw).into());
+                    }
                     return Err("CLI 返回失败，请检查账号、网络或额度".into());
                 }
                 return Ok(rx.recv_timeout(Duration::from_secs(3))?.trim().to_owned());
@@ -205,6 +231,7 @@ pub fn collect(id: i64, worker: &str, model: &str, job: &Job, candidate: &str) -
 }
 pub fn default_model(worker: &str) -> &'static str {
     match worker {
+        "antigravity" => "gemini-4-hydrogen-low",
         "grok" => "grok-4.7",
         "doubao" => "person-deepseek-v4-1-flash-261017",
         "workbuddy" => "deepseek-v4.1-flash",
@@ -399,6 +426,7 @@ impl CodexCounters {
 pub fn probe(id: &str) -> Value {
     let result = match id {
         "codex" => codex(),
+        "antigravity" => antigravity::probe(),
         "grok" => grok(),
         "doubao" => (|| -> Result<Value> {
             run("doubao", &["auth", "status", "--verify"], "", 20)?;
@@ -414,6 +442,9 @@ pub fn probe(id: &str) -> Value {
     let mut v = result.unwrap_or_else(|_| json!({"online":false}));
     if id == "workbuddy" {
         v["transport"] = json!("codebuddy-cli");
+    }
+    if id == "antigravity" {
+        v["transport"] = json!("agy");
     }
     v["checked"] = json!(now());
     v
@@ -530,6 +561,7 @@ pub fn execute(worker: &str, job: &Job, model: &str) -> Result<Output> {
     let prompt = task_prompt(job)?;
     let effort = job.effort.as_str();
     let text = match worker {
+        "antigravity" => return antigravity::execute(&prompt, model),
         "grok" => run(
             worker,
             &[

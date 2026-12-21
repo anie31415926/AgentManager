@@ -43,6 +43,7 @@ const names = {
   grok: "Grok",
   doubao: "豆包",
   workbuddy: "WorkBuddy",
+  antigravity: "Antigravity",
 };
 const ids = Object.keys(names),
   workers = ids.slice(1);
@@ -102,6 +103,7 @@ const descriptions = {
   grok: "Grok CLI · Premium",
   doubao: "Doubao CLI · 官方客户端",
   workbuddy: "CodeBuddy Code · 官方 CLI",
+  antigravity: "Antigravity CLI · agy",
 };
 const formatter = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit",
@@ -154,7 +156,7 @@ function Status({ id, p, lead = false }) {
           : "未连接"
         : lead
           ? "主控"
-          : id === "workbuddy"
+          : id === "workbuddy" || id === "antigravity"
             ? p.verified
               ? "已验证"
               : "待验证"
@@ -334,11 +336,11 @@ function Circuit({ d, edit, go }) {
       <div className="gridbg">
         <div className="net">
           <svg
-            viewBox="0 0 1000 210"
+            viewBox="0 0 1000 260"
             preserveAspectRatio="none"
             className="wires"
           >
-            <path d="M140 105 H465" className="wire hot" />
+            <path d="M140 130 H465" className="wire hot" />
             {targets.map((id, i) => (
               <path
                 key={id}
@@ -350,19 +352,7 @@ function Circuit({ d, edit, go }) {
                       ? "available"
                       : "")
                 }
-                d={
-                  targets.length === 3 && i === 1
-                    ? "M465 105H875"
-                    : "M465 105 H575 Q615 105 615 " +
-                      (i === 0 ? 83 : 127) +
-                      " V" +
-                      (i === 0 ? 55 : 155) +
-                      " Q615 " +
-                      (i === 0 ? 29 : 181) +
-                      " 655 " +
-                      (i === 0 ? 29 : 181) +
-                      " H875"
-                }
+                d={`M465 130 H550 C640 130 575 ${28 + (204 * i) / (targets.length - 1)} 670 ${28 + (204 * i) / (targets.length - 1)} H875`}
               />
             ))}
           </svg>
@@ -398,7 +388,7 @@ function Circuit({ d, edit, go }) {
                       : !d.providers[id].online
                         ? "离线"
                         : d.providers[id].ready
-                          ? "可用"
+                          ? d.providers[id].manualOnly ? "手动" : "可用"
                           : "受限"}
                 </small>
               </button>
@@ -437,9 +427,14 @@ function Preference({ config, change, busy }) {
           aria-label="优先执行端"
           value={manual || free ? "paused" : config.preferred || ""}
           disabled={busy || manual || free}
-          onChange={(e) =>
-            change({ ...config, preferred: e.target.value || null })
-          }
+          onChange={(e) => {
+            const preferred = e.target.value || null;
+            change({
+              ...config,
+              preferred,
+              antigravityAuto: preferred === "antigravity" || config.antigravityAuto,
+            });
+          }}
         >
           {(manual || free) && (
             <option value="paused">
@@ -945,6 +940,18 @@ function ModelInfo({ id, d, close, save }) {
                   ? "默认模型最近一次调用成功"
                   : "默认模型尚未通过调用验证，暂不自动派单"}
               。调用可扣除通用积分，已上报消耗不代表账户余额。
+            </p>
+          )}
+          {id === "antigravity" && (
+            <p className="notice">
+              {!p.online
+                ? "未连接：请检查 agy 安装和登录状态。"
+                : p.left == null
+                  ? "无法核验共享额度，派单暂停。"
+                  : p.verified
+                    ? "默认模型最近一次调用成功。"
+                    : "模型目录与额度可读不代表当前地区或账号可调用。"}
+              {p.manualOnly ? "仅手动派单" : "自动调度使用默认模型"}，禁用额外 AI 积分。
             </p>
           )}
           {id === "grok" && p.billing === "unlimited" && (
@@ -1653,6 +1660,25 @@ function Rules({ d, save }) {
           </select>
         </div>
         <Preference config={c} change={set} busy={d.busy} />
+        <div className="split">
+          <div>
+            Antigravity 自动调度
+            <small className="trialNote">
+              {modelLabel(d, "antigravity", c.models.antigravity)} · 共享额度 · 禁用额外 AI 积分
+            </small>
+          </div>
+          <Switch
+            label="Antigravity 自动调度"
+            value={c.antigravityAuto}
+            onChange={(antigravityAuto) =>
+              set({
+                ...c,
+                antigravityAuto,
+                preferred: !antigravityAuto && c.preferred === "antigravity" ? null : c.preferred,
+              })
+            }
+          />
+        </div>
         {c.preferred === "grok" &&
           c.mode !== "manual" &&
           c.pricing.budget !== "free" &&
@@ -1705,8 +1731,9 @@ function Rules({ d, save }) {
           <div>
             Codex 经济试派
             <small className="trialNote">
-              单次一单 · 公开文本与虚构数据 · 允许普通积分 ·
-              排除超额计费未关闭的 Grok
+              单次一单 · 公开文本与虚构数据 · 允许普通积分
+              {c.antigravityAuto && " · Antigravity 共享额度"}
+              {" · 排除超额计费未关闭的 Grok"}
             </small>
           </div>
           <Switch
@@ -1797,11 +1824,13 @@ function Library({ d, save, edit, show }) {
           <small>
             {id === "workbuddy" && p.online
               ? "CodeBuddy CLI 目录"
-              : id === "grok"
-                ? "仅 Grok 自有模型"
-                : p.online
-                  ? "在线目录"
-                  : "目录未连接"}
+              : id === "antigravity" && p.online
+                ? p.manualOnly ? "agy 目录 · 仅手动" : "agy 目录 · 共享额度"
+                : id === "grok"
+                  ? "仅 Grok 自有模型"
+                  : p.online
+                    ? "在线目录"
+                    : "目录未连接"}
           </small>
         </div>
         <label className="find">
@@ -1827,7 +1856,9 @@ function Library({ d, save, edit, show }) {
             <small>{m.id}</small>
           </div>
           <span>
-            {m.efforts?.map((k) => strength[k]).join(" · ") || "平台默认"}
+            {id === "antigravity"
+              ? "随模型固定"
+              : m.efforts?.map((k) => strength[k]).join(" · ") || "平台默认"}
           </span>
           <button
             className={def === m.id ? "favorite" : ""}
@@ -1863,7 +1894,7 @@ function Composer({ d, close, submitted, report, initial }) {
       initial.idHint ||
         (d.auto
           ? "auto"
-          : workers.find((id) => d.providers[id].ready) || "auto"),
+          : workers.find((id) => !d.providers[id].manualOnly && d.providers[id].ready) || "auto"),
     ),
     [confirm, setConfirm] = useState(false),
     [sending, setSending] = useState(false);
@@ -1924,7 +1955,7 @@ function Composer({ d, close, submitted, report, initial }) {
   const current = models(d, target).find((m) => m.id === model);
   const credit =
     target &&
-    target !== "grok" &&
+    paidWorkers.includes(target) &&
     !eng &&
     d.config.credits &&
     provider.left == null &&
@@ -2118,8 +2149,9 @@ function Composer({ d, close, submitted, report, initial }) {
                 checked={confirm}
                 onChange={(e) => setConfirm(e.target.checked)}
               />
-              确认使用 {names[target]} 一次，可能扣除
-              {target === "workbuddy" ? "通用" : ""}积分
+              {target === "antigravity"
+                ? "确认使用一次 Antigravity 共享额度"
+                : `确认使用 ${names[target]} 一次，可能扣除${target === "workbuddy" ? "通用" : ""}积分`}
             </label>
           ) : null}
         </div>

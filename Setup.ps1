@@ -94,6 +94,7 @@ try {
     foreach ($item in @(
         @('doubao',$system.doubaoCli,'doubao auth login'),
         @('grok',$system.grokCli,'grok login'),
+        @('antigravity',$system.antigravityCli,'agy login'),
         @('workbuddy',$system.codebuddyCli,'codebuddy.cmd (Chinese Site)')
     )) {
         $id, $installed, $login = $item
@@ -103,6 +104,7 @@ try {
             elseif (!$p.online) {"check network and login: $login"}
             elseif ($id -eq 'workbuddy' -and !$p.verified) {"catalog only; verify login: $login; first authorized task required"}
             elseif (!$s.config.enabled.$id) {'disabled by policy'}
+            elseif ($id -eq 'antigravity' -and $p.manualOnly) {'manual only; automatic routing is disabled'}
             elseif (!$p.ready) {'seen; check quota and limits'}
             else {'available at last check'}
         "$id : $state"

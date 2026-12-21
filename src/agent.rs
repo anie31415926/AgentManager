@@ -29,6 +29,7 @@ pub fn initialize(h: &mut Hub) -> Result<()> {
         let path = env::current_exe()?.with_file_name("policy.json");
         if path.is_file() {
             let mut cfg: Config = serde_json::from_slice(&fs::read(path)?)?;
+            cfg.upgrade();
             cfg.portable();
             if !cfg.valid() {
                 return Err("迁移策略格式不正确".into());
@@ -97,7 +98,7 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
             }
             for id in IDS {
                 let p = &mut v["providers"][id];
-                if !allowed || (h.trial() && !h.trial_worker(id)) {
+                if !allowed || p["manualOnly"] == true || (h.trial() && !h.trial_worker(id)) {
                     p["ready"] = json!(false);
                 }
                 p["modelCount"] = json!(p["models"].as_array().map_or(0, Vec::len));
@@ -117,7 +118,7 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
             let id = args["worker"]
                 .as_str()
                 .filter(|id| IDS[1..].contains(id))
-                .ok_or("请选择 grok、doubao 或 workbuddy")?;
+                .ok_or("请选择 grok、doubao、workbuddy 或 antigravity")?;
             let h = hub.lock().unwrap();
             let v = h.info(id);
             Ok(
