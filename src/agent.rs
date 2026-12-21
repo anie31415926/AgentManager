@@ -29,6 +29,7 @@ pub fn initialize(h: &mut Hub) -> Result<()> {
         let path = env::current_exe()?.with_file_name("policy.json");
         if path.is_file() {
             let mut cfg: Config = serde_json::from_slice(&fs::read(path)?)?;
+            cfg.upgrade();
             cfg.portable();
             if !cfg.valid() {
                 return Err("迁移策略格式不正确".into());
@@ -67,6 +68,11 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
         }
     }
     match req["op"].as_str().unwrap_or_default() {
+        "stay-local" => {
+            let h = hub.lock().unwrap();
+            h.check_controller(client, model)?;
+            activity::stay_local(&h, serde_json::from_value(args)?)
+        }
         "reflect" | "feedback" => {
             let h = hub.lock().unwrap();
             h.check_controller(client, model)?;
@@ -78,13 +84,32 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
         }
         "status" | "doctor" => {
             let h = hub.lock().unwrap();
+            // Web routes can include manually approved workers unavailable to this client.
+            let allowed = h.config.mcp
+                && h.check_controller(client, model).is_ok()
+                && h.check_catalog(&h.config).is_ok();
             let mut v = if req["op"] == "status" && args["compact"] == true {
                 h.compact_status()?
             } else {
                 let mut v = h.state()?;
                 v.as_object_mut().unwrap().remove("jobs");
+                for (key, kind) in [
+                    ("auto", "summary"),
+                    ("engineeringAuto", "tests"),
+                    ("fixturesAuto", "fixtures"),
+                ] {
+                    v[key] = if allowed {
+                        json!(h.suggest(kind, true))
+                    } else {
+                        Value::Null
+                    };
+                }
                 for id in IDS {
                     let p = &mut v["providers"][id];
+                    if !allowed || p["manualOnly"] == true || (h.trial() && !h.trial_worker(id)) {
+                        p["ready"] = json!(false);
+                        p["autoReady"] = json!(false);
+                    }
                     p["modelCount"] = json!(p["models"].as_array().map_or(0, Vec::len));
                     if let Some(o) = p.as_object_mut() {
                         o.remove("models");
@@ -92,13 +117,9 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
                 }
                 v
             };
+            v["canDelegate"] = json!(allowed);
             v["client"] = json!(client);
             v["clientModel"] = json!(model);
-            v["canDelegate"] = json!(
-                h.config.mcp
-                    && h.check_controller(client, model).is_ok()
-                    && h.check_catalog(&h.config).is_ok()
-            );
             v["version"] = json!(VERSION);
             if req["op"] == "doctor" {
                 v["installation"] = connection()
@@ -109,7 +130,7 @@ pub fn route(hub: Shared, req: Value) -> Result<Value> {
             let id = args["worker"]
                 .as_str()
                 .filter(|id| IDS[1..].contains(id))
-                .ok_or("请选择 grok、doubao 或 workbuddy")?;
+                .ok_or("请选择 grok、doubao、workbuddy 或 antigravity")?;
             let h = hub.lock().unwrap();
             let v = h.info(id);
             Ok(
@@ -289,6 +310,10 @@ fn usage() {
         "Active controller: codex, or doubao/workbuddy with --client NAME --controller-model ID before COMMAND.\n  reflect (UTF-8 JSON on stdin) | feedback (latest human ratings)"
     );
     println!("Batch: batch-preview | batch   Read up to three tasks as UTF-8 JSON on stdin");
+    println!("Dispatch: optional instruction (controller brief) + source (data only), 6000 characters combined.");
+    println!(
+        "Local decision: stay-local KIND authorization|budget|quality|verification|unavailable"
+    );
     println!("Review: AI-Hub.exe [--client NAME] review ID accepted|edited|rejected|unrated");
     println!("AI Hub {VERSION} (Windows x64)\nAI-Hub.exe [--client NAME] COMMAND\n  doctor | status [--compact] | models WORKER | jobs | result ID [WAIT_SECONDS]\n  preview | dispatch        Read one UTF-8 JSON task on stdin\n  batch-preview | batch     Read UTF-8 JSON with tasks array on stdin\n  review ID VERDICT\n  mcp                       Start stdio MCP\n  mcp-config                Print MCP configuration for this location\n  export-policy             Print portable policy without manual balances\n  serve                     Run the dashboard on http://{ADDR}");
 }
@@ -316,6 +341,7 @@ fn action(client: &str, model: &str, op: &str, rest: &[String]) -> Result<Value>
         }
         "status" if rest == ["--compact"] => json!({"compact": true}),
         "doctor" | "status" | "jobs" | "feedback" => json!({}),
+        "stay-local" if rest.len() == 2 => json!({"kind":rest[0],"reason":rest[1]}),
         "models" => json!({"worker":rest.first()}),
         "review" => {
             json!({"id":rest.first().ok_or("需要任务编号")?.parse::<i64>()?,"verdict":rest.get(1)})

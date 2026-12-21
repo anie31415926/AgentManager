@@ -9,7 +9,7 @@ pub fn inputs(root: &Path) -> io::Result<String> {
         "package.json".into(),
         "package-lock.json".into(),
     ];
-    for dir in ["src", "ui", "bridge", "static"] {
+    for dir in ["src", "src/providers", "ui", "bridge", "static"] {
         for entry in fs::read_dir(root.join(dir))? {
             let file = entry?;
             if file.file_type()?.is_file() {

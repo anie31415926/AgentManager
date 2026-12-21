@@ -26,6 +26,7 @@ const [init, tools, full, compact] = result.stdout.trim().split(/\r?\n/).map(lin
 assert.equal(init.serverInfo.name, "ai-hub");
 assert.equal(tools.tools.length, 9);
 assert.ok(tools.tools.find(t => t.name === "hub_status").inputSchema.properties.compact);
+assert.ok(tools.tools.find(t => t.name === "hub_models").inputSchema.properties.worker.enum.includes("antigravity"));
 const payload = response => {
   assert.equal(response.isError, false);
   return response.content[0].text;
@@ -35,9 +36,10 @@ const base = JSON.parse(a), slim = JSON.parse(b);
 for (const key of ["version", "client", "clientModel", "canDelegate", "today", "updated"]) {
   assert.equal(base[key], slim[key], "State changed during the measurement");
 }
-for (const key of ["controller", "controllerModel", "version", "mcp", "preferred"]) {
+for (const key of ["controller", "controllerModel", "version", "mcp", "preferred", "codexTrial", "antigravityAuto"]) {
   assert.equal(base.config[key], slim.config[key], "Policy changed during the measurement");
 }
+assert.equal(base.config.models.antigravity, slim.config.models.antigravity);
 const fullBytes = Buffer.byteLength(a);
 const compactBytes = Buffer.byteLength(b);
 assert.ok(compactBytes < fullBytes);

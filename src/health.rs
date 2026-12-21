@@ -20,7 +20,7 @@ impl Hub {
         if count >= self.config.daily || id == self.controller() || !self.eligible(id, true) {
             return (false, false);
         }
-        let mut job = Self::sample_job(false);
+        let mut job = Self::sample_job("summary");
         let others = IDS[1..]
             .iter()
             .filter(|&&w| w != id)
@@ -42,10 +42,12 @@ impl Hub {
                 "cap":c.caps[*id],"enabled":c.enabled.get(*id).copied().unwrap_or(false)});
         }
         nodes["grok"]["billing"] = self.probes["grok"]["billing"].clone();
+        nodes["antigravity"]["manualOnly"] = json!(!c.antigravity_auto);
         nodes["workbuddy"]["verified"] = json!(self.verified_model(&c.models["workbuddy"]));
         Ok(
             json!({"busy":self.busy,"syncing":self.syncing,"today":self.count()?,"updated":self.updated,
             "providers":nodes,"config":{"version":c.version,"controller":c.controller,
+            "codexTrial":c.codex_trial,"antigravityAuto":c.antigravity_auto,"models":c.models,
             "controllerModel":c.controller_model,"mcp":c.mcp,"mode":c.mode,"preferred":c.preferred,
             "reserve":c.reserve,"daily":c.daily,"pricing":{"budget":c.pricing.budget,"strict":c.pricing.strict}}}),
         )
@@ -159,7 +161,10 @@ pub(super) fn check(hub: &Shared) -> Result<Value> {
         })
         .ok()
         .and_then(|s| serde_json::from_str::<Config>(&s).ok());
-    let same = stored.is_some_and(|v| json!(v) == json!(h.config));
+    let same = stored.is_some_and(|mut v| {
+        v.upgrade();
+        json!(v) == json!(h.config)
+    });
     let seen = h.last_controller_call();
     let can = h.config.mcp && h.check_catalog(&h.config).is_ok();
     Ok(

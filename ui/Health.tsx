@@ -11,7 +11,7 @@ export function accessLabel(id, p, lead = false) {
   if (!p.online) return id === "codex" ? "无快照" : "未连接";
   if (id === "codex") return "本机统计";
   if (p.autoReady) return "可自动";
-  if (id === "workbuddy" && !p.verified) return "待验证";
+  if ((id === "workbuddy" || id === "antigravity") && !p.verified) return "待验证";
   return p.manualReady ? "仅指定" : "受限";
 }
 
@@ -91,7 +91,7 @@ export function Health({ d, api, names, Logo, go, report, load }) {
     catch (e) { fail(e.message); wait(false); }
   };
   const e = h?.efficiency;
-  const workerIds = ["grok", "doubao", "workbuddy"].filter(id => id !== d.controller);
+  const workerIds = ["grok", "doubao", "workbuddy", "antigravity"].filter(id => id !== d.controller);
   const strict = d.config.pricing.strict;
   const props = { info:h, report };
   return (
@@ -135,13 +135,19 @@ export function Health({ d, api, names, Logo, go, report, load }) {
             const p = d.providers[id];
             const installed = h.system[id === "workbuddy" ? "codebuddyCli" : id + "Cli"];
             const risk = id === "grok" && p.billing === "unlimited";
-            const pendingVerification = id === "workbuddy" && !p.verified;
+            const agy = id === "antigravity";
+            const pendingVerification = (id === "workbuddy" || agy) && !p.verified;
             const note = !installed ? "请安装官方 CLI" : !p.checked ? "等待检测" : !p.online ? p.issue || "请检查授权与网络"
               : !d.config.enabled[id] ? "已关闭执行权限" : risk ? (strict ? "严格模式已拦截超额风险" : "超额计费不限额")
-              : pendingVerification ? "默认模型待首次授权调用验证"
               : p.calls >= d.config.caps[id] || d.today >= d.config.daily ? "已达今日上限"
+              : agy && p.left == null ? "共享周额度未知"
+              : agy && p.left <= d.config.reserve ? "已达共享周额度保护线"
+              : agy && p.manualOnly ? "仅手动派单，禁用额外 AI 积分"
+              : pendingVerification ? "默认模型待授权调用验证"
+              : agy ? (p.autoReady ? "共享周额度，禁用额外 AI 积分" : "检查策略与可用额度")
               : !p.manualReady && strict ? "检查估价和积分上限" : !p.autoReady ? "检查策略与可用额度" : "目录内 " + p.models.length + " 个模型";
             const auth = !installed ? "缺少 CLI" : !p.online ? "待连接" :
+              agy ? (p.verified ? "有成功记录" : "已登录，待验证") :
               id !== "workbuddy" ? "授权已核验" : account?.hasAccount ? "有登录记录" : p.verified ? "有成功记录" : "仅读到目录";
             return <div className="health-node" key={id}>
               <b><Logo id={id} size={19} />{names[id]}</b>

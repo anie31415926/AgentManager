@@ -45,6 +45,7 @@ const names = {
   grok: "Grok",
   doubao: "豆包",
   workbuddy: "WorkBuddy",
+  antigravity: "Antigravity",
 };
 const ids = Object.keys(names),
   workers = ids.slice(1);
@@ -66,9 +67,9 @@ const nav = [
 ];
 const kinds = {
   summary: "文本摘要",
-  extract: "待办提取",
+  extract: "信息提取",
   proof: "文字校对",
-  translate: "翻译为中文",
+  translate: "文本翻译",
   tests: "编写单元测试",
   annotate: "补充代码注释",
   fixtures: "生成测试数据",
@@ -105,6 +106,7 @@ const descriptions = {
   grok: "Grok CLI · Premium",
   doubao: "Doubao CLI · 官方客户端",
   workbuddy: "CodeBuddy Code · 官方 CLI",
+  antigravity: "Antigravity CLI · agy",
 };
 const formatter = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit",
@@ -324,11 +326,11 @@ function Circuit({ d, edit, go }) {
       <div className="gridbg">
         <div className="net">
           <svg
-            viewBox="0 0 1000 210"
+            viewBox="0 0 1000 260"
             preserveAspectRatio="none"
             className="wires"
           >
-            <path d="M140 105 H465" className="wire hot" />
+            <path d="M140 130 H465" className="wire hot" />
             {targets.map((id, i) => (
               <path
                 key={id}
@@ -340,19 +342,7 @@ function Circuit({ d, edit, go }) {
                       ? "available"
                       : "")
                 }
-                d={
-                  targets.length === 3 && i === 1
-                    ? "M465 105H875"
-                    : "M465 105 H575 Q615 105 615 " +
-                      (i === 0 ? 83 : 127) +
-                      " V" +
-                      (i === 0 ? 55 : 155) +
-                      " Q615 " +
-                      (i === 0 ? 29 : 181) +
-                      " 655 " +
-                      (i === 0 ? 29 : 181) +
-                      " H875"
-                }
+                d={`M465 130 H550 C640 130 575 ${28 + (204 * i) / (targets.length - 1)} 670 ${28 + (204 * i) / (targets.length - 1)} H875`}
               />
             ))}
           </svg>
@@ -419,9 +409,14 @@ function Preference({ config, change, busy }) {
           aria-label="优先执行端"
           value={manual || free ? "paused" : config.preferred || ""}
           disabled={busy || manual || free}
-          onChange={(e) =>
-            change({ ...config, preferred: e.target.value || null })
-          }
+          onChange={(e) => {
+            const preferred = e.target.value || null;
+            change({
+              ...config,
+              preferred,
+              antigravityAuto: preferred === "antigravity" || config.antigravityAuto,
+            });
+          }}
         >
           {(manual || free) && (
             <option value="paused">
@@ -509,6 +504,143 @@ function Quick({ d, save, go }) {
         </div>
       </div>
     </section>
+  );
+}
+const events = { preview: "仅预览", dispatch: "已派单", local: "本地处理" };
+function DecisionLog({ d, view }) {
+  const [data, setData] = useState(null),
+    [error, fail] = useState(""),
+    [filter, setFilter] = useState(""),
+    [limit, more] = useState(12);
+  useEffect(() => {
+    let current = true;
+    api("activity")
+      .then((rows) => {
+        if (current) {
+          setData(rows);
+          fail("");
+        }
+      })
+      .catch((e) => {
+        if (current) fail(e.message);
+      });
+    return () => {
+      current = false;
+    };
+  }, [d]);
+  const rows = (data || []).filter((r) => !filter || r.event === filter);
+  return (
+    <section className="panel">
+      <div className="sectionTitle">
+        <h2>Agent 调度</h2>
+        <div className="filters">
+          <select
+            aria-label="调度动作"
+            value={filter}
+            onChange={(e) => {
+              setFilter(e.target.value);
+              more(12);
+            }}
+          >
+            <option value="">全部动作</option>
+            {Object.entries(events).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+      {error ? (
+        <p className="notice warn">{error}</p>
+      ) : !data ? (
+        <div className="empty">
+          <LoaderCircle className="spin" />
+        </div>
+      ) : !rows.length ? (
+        <div className="empty">
+          <Inbox />
+          暂无调度记录
+        </div>
+      ) : (
+        rows.slice(0, limit).map((r, i) => {
+          const job = r.job && d.jobs.find((j) => j.id === r.job);
+          return (
+            <div className="decisionRow" key={i}>
+              <div>
+                <span
+                  className={
+                    "status " +
+                    (r.event === "dispatch"
+                      ? "green"
+                      : r.event === "preview"
+                        ? "blue"
+                        : "")
+                  }
+                >
+                  {events[r.event]}
+                </span>
+                <small>{fmt(r.at)}</small>
+              </div>
+              <div>
+                <b>{kinds[r.kind]}</b>
+                <small>
+                  {names[r.controller]}
+                  {r.worker && " → " + names[r.worker]}
+                </small>
+              </div>
+              <div className="decisionDetail">
+                {r.model && <b>{r.model}</b>}
+                <small>{r.reason}</small>
+              </div>
+              {r.job &&
+                (job ? (
+                  <button className="link" onClick={() => view(job)}>
+                    #{r.job} · {states[r.state]}
+                    <ChevronRight size={15} />
+                  </button>
+                ) : (
+                  <small>
+                    #{r.job} · {states[r.state]}
+                  </small>
+                ))}
+            </div>
+          );
+        })
+      )}
+      {rows.length > limit && (
+        <div className="pager">
+          <button className="link" onClick={() => more(limit + 12)}>
+            更多记录 <ChevronRight size={15} />
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function TaskRecords({ d, view }) {
+  const [decisions, showDecisions] = useState(false);
+  return (
+    <>
+      <div className="modes recordModes" role="group" aria-label="任务视图">
+        {["派单明细", "调度决策"].map((label, i) => (
+          <button
+            key={label}
+            aria-pressed={decisions === !!i}
+            className={decisions === !!i ? "picked" : ""}
+            onClick={() => showDecisions(!!i)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {decisions ? (
+        <DecisionLog d={d} view={view} />
+      ) : (
+        <HistoryView d={d} all view={view} />
+      )}
+    </>
   );
 }
 function HistoryView({ d, all = false, go, view }) {
@@ -790,6 +922,18 @@ function ModelInfo({ id, d, close, save }) {
                   ? "默认模型最近一次调用成功"
                   : "默认模型待验证，需指定该模型完成一次获授权的任务。已确认的限免模型单独判断"}
               。调用可扣除通用积分，已上报消耗不代表账户余额。
+            </p>
+          )}
+          {id === "antigravity" && (
+            <p className="notice">
+              {!p.online
+                ? "未连接：请检查 agy 安装和登录状态。"
+                : p.left == null
+                  ? "无法核验共享额度，派单暂停。"
+                  : p.verified
+                    ? "默认模型最近一次调用成功。"
+                    : "模型目录与额度可读不代表当前地区或账号可调用。"}
+              {p.manualOnly ? "仅手动派单" : "自动调度使用默认模型"}，禁用额外 AI 积分。
             </p>
           )}
           {id === "grok" && p.billing === "unlimited" && (
@@ -1508,6 +1652,25 @@ function Rules({ d, save }) {
           </select>
         </div>
         <Preference config={c} change={set} busy={d.busy} />
+        <div className="split">
+          <div>
+            Antigravity 自动调度
+            <small className="trialNote">
+              {modelLabel(d, "antigravity", c.models.antigravity)} · 共享额度 · 禁用额外 AI 积分
+            </small>
+          </div>
+          <Switch
+            label="Antigravity 自动调度"
+            value={c.antigravityAuto}
+            onChange={(antigravityAuto) =>
+              set({
+                ...c,
+                antigravityAuto,
+                preferred: !antigravityAuto && c.preferred === "antigravity" ? null : c.preferred,
+              })
+            }
+          />
+        </div>
         {c.preferred === "grok" &&
           c.mode !== "manual" &&
           c.pricing.budget !== "free" &&
@@ -1554,6 +1717,21 @@ function Rules({ d, save }) {
             label="允许 Agent 派单"
             value={c.mcp}
             onChange={(mcp) => set({ ...c, mcp })}
+          />
+        </div>
+        <div className="split">
+          <div>
+            Codex 经济试派
+            <small className="trialNote">
+              单次一单 · 公开文本与虚构数据 · 允许普通积分
+              {c.antigravityAuto && " · Antigravity 共享额度"}
+              {" · 排除超额计费未关闭的 Grok"}
+            </small>
+          </div>
+          <Switch
+            label="Codex 经济试派"
+            value={c.codexTrial}
+            onChange={(codexTrial) => set({ ...c, codexTrial })}
           />
         </div>
         <div className="split">
@@ -1638,11 +1816,13 @@ function Library({ d, save, edit, show }) {
           <small>
             {id === "workbuddy" && p.online
               ? "CodeBuddy CLI 目录"
-              : id === "grok"
-                ? "仅 Grok 自有模型"
-                : p.online
-                  ? "在线目录"
-                  : "目录未连接"}
+              : id === "antigravity" && p.online
+                ? p.manualOnly ? "agy 目录 · 仅手动" : "agy 目录 · 共享额度"
+                : id === "grok"
+                  ? "仅 Grok 自有模型"
+                  : p.online
+                    ? "在线目录"
+                    : "目录未连接"}
           </small>
         </div>
         <label className="find">
@@ -1668,7 +1848,9 @@ function Library({ d, save, edit, show }) {
             <small>{m.id}</small>
           </div>
           <span>
-            {m.efforts?.map((k) => strength[k]).join(" · ") || "平台默认"}
+            {id === "antigravity"
+              ? "随模型固定"
+              : m.efforts?.map((k) => strength[k]).join(" · ") || "平台默认"}
           </span>
           <button
             className={def === m.id ? "favorite" : ""}
@@ -1698,18 +1880,21 @@ function Library({ d, save, edit, show }) {
 }
 function Composer({ d, close, submitted, report, initial }) {
   const [kind, setKind] = useState("summary"),
+    [instruction, setInstruction] = useState(""),
     [source, setSource] = useState(""),
     [worker, setWorker] = useState(
       initial.idHint ||
         (d.auto
           ? "auto"
-          : workers.find((id) => d.providers[id].manualReady) || "auto"),
+          : workers.find((id) => !d.providers[id].manualOnly && d.providers[id].manualReady) || "auto"),
     ),
     [confirm, setConfirm] = useState(false),
     [sending, setSending] = useState(false);
   const [override, change] = useState(initial.modelHint || ""),
     [effort, setEffort] = useState("");
   const eng = engineering(kind);
+  const inputLength =
+    Array.from(instruction.trim()).length + Array.from(source).length;
   const [budget, setBudget] = useState(d.config.pricing.budget);
   const [preview, update] = useState(null);
   const query = JSON.stringify({
@@ -1762,7 +1947,7 @@ function Composer({ d, close, submitted, report, initial }) {
   const current = models(d, target).find((m) => m.id === model);
   const credit =
     target &&
-    target !== "grok" &&
+    paidWorkers.includes(target) &&
     !eng &&
     d.config.credits &&
     provider.left == null &&
@@ -1794,12 +1979,13 @@ function Composer({ d, close, submitted, report, initial }) {
               : "";
   async function send(e) {
     e.preventDefault();
-    if (sending || reason) return;
+    if (sending || reason || inputLength > 6000 || !source.trim()) return;
     setSending(true);
     try {
       const j = await api("dispatch", {
         kind,
         worker,
+        instruction: instruction.trim(),
         source,
         confirm,
         expected: target,
@@ -1903,19 +2089,38 @@ function Composer({ d, close, submitted, report, initial }) {
             </label>
           )}
           <label>
+            任务要求（可选）
+            <textarea
+              rows={2}
+              value={instruction}
+              onChange={(e) => setInstruction(e.target.value)}
+              placeholder={
+                kind === "extract"
+                  ? "指定字段与格式，留空提取待办、负责人和期限"
+                  : kind === "translate"
+                    ? "目标语言、术语和格式，留空译为简体中文"
+                    : "处理目标、输出格式和验收标准"
+              }
+            />
+          </label>
+          <label>
             <div className="split">
               {eng ? "已授权代码或数据规格" : "待处理原文"}
-              <em>{source.length} / 6000</em>
+              <em>合计 {inputLength} / 6000</em>
             </div>
             <textarea
               rows={4}
-              maxLength={6000}
               placeholder="仅限已授权、非敏感的文本"
               required
               value={source}
               onChange={(e) => setSource(e.target.value)}
             />
           </label>
+          {inputLength > 6000 && (
+            <p className="notice warn" role="alert">
+              任务要求和原文合计超出 {inputLength - 6000} 字
+            </p>
+          )}
           {eng && <p className="notice">单文件候选 · 仅归档，待主控复核</p>}
           {ready?.error && (
             <p className="notice warn" role="alert">
@@ -1936,8 +2141,9 @@ function Composer({ d, close, submitted, report, initial }) {
                 checked={confirm}
                 onChange={(e) => setConfirm(e.target.checked)}
               />
-              确认使用 {names[target]} 一次，可能扣除
-              {target === "workbuddy" ? "通用" : ""}积分
+              {target === "antigravity"
+                ? "确认使用一次 Antigravity 共享额度"
+                : `确认使用 ${names[target]} 一次，可能扣除${target === "workbuddy" ? "通用" : ""}积分`}
             </label>
           ) : null}
         </div>
@@ -1948,7 +2154,11 @@ function Composer({ d, close, submitted, report, initial }) {
           <button
             className="primary"
             disabled={
-              !!reason || !source.trim() || sending || (need && !confirm)
+              !!reason ||
+              !source.trim() ||
+              inputLength > 6000 ||
+              sending ||
+              (need && !confirm)
             }
           >
             <Send />
@@ -3158,7 +3368,7 @@ function App() {
               <HistoryView d={d} go={() => go(1)} view={view} />
             </>
           )}
-          {tab === 1 && <HistoryView d={d} all view={view} />}
+          {tab === 1 && <TaskRecords d={d} view={view} />}
           {tab === 2 && <Rules d={d} save={save} />}
           {tab === 3 && <Library d={d} save={save} edit={edit} show={show} />}
           {tab === 4 && <Analytics d={d} />}

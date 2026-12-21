@@ -21,6 +21,10 @@
 
 WorkBuddy 节点使用官方 CodeBuddy Code CLI，需要 Node.js 22+。运行 `npm.cmd install -g @tencent-ai/codebuddy-code`，然后运行 `codebuddy.cmd`，国内账号选择 Chinese Site 登录。使用的是 CLI 单独授权，桌面端登录不能代替。无需启动 8787 服务。
 
+Antigravity 节点使用 [官方 CLI](https://antigravity.google/docs/install?tab=cli)（已核对 1.6.1），不是 IDE。默认检查 `%LOCALAPPDATA%\agy\bin\agy.exe` 和 PATH，也可设置 `AI_HUB_ANTIGRAVITY` 指向可信 agy.exe 的绝对路径。在 PowerShell 运行 `& "$env:LOCALAPPDATA\agy\bin\agy.exe" login` 后同步。进入「模型管理 → Antigravity」选择带强度的默认模型。在「调度策略」开启自动调度，或直接选为优先执行端并保存。未开启时仍可在网页逐单确认。派单会消耗共享额度，不使用额外 AI 积分。若 Google 返回地区限制，请核实服务可用地区，不重复提交。CLI 的 `models antigravity` 与 MCP 的 `hub_models` 可查询目录；开启后可按预览路线向默认模型派单。
+
+从 0.5.4 起，AI Hub 会在临时用户目录中同步 Antigravity 的空白统一登录标记，由官方 CLI 识别本机登录，不复制凭据、全局规则或 MCP 配置。若 CLI 登录后工作台仍显示未连接，先点「同步用量」，再核对运行服务的 Windows 用户和 CLI 版本。
+
 除显式确认的限免模型外，在「模型管理」确认 WorkBuddy 默认模型，用非敏感短文本指定该模型完成首单后，才能参与自动调度。首次验证是实际调用，可能消耗积分。CLI 只提供已上报消耗，可扣通用积分，未提供实时账户余额。
 
 ## 日常维护与回滚
@@ -46,7 +50,7 @@ WorkBuddy 节点使用官方 CodeBuddy Code CLI，需要 Node.js 22+。运行 `n
 - WorkBuddy：在「Agent 接入」中复制 PowerShell 启动命令，手动开启指定模型的 CodeBuddy 会话。本次只加载 AI Hub MCP，不修改全局注册。
 - 豆包：同页复制启动命令，进入指定模型的新会话。通过 CLI 调用 AI Hub，不假定豆包支持 MCP。向可信会话提供本页规则及「预览命令」中的本机程序路径和参数。
 - 以下示例按默认 Codex 编写。豆包或 WorkBuddy 会话须把 `--client codex` 换成 `--client doubao --controller-model ID` 或 `--client workbuddy --controller-model ID`，ID 为当前指定模型。先核对 status 的 canDelegate 与实际会话；不匹配时停止，不更换身份。换模型后重新接入。
-- Grok 仅执行任务。曾手动注册的 Grok MCP 不会自动删除。
+- Grok 和 Antigravity 仅执行任务。曾手动注册的 Grok MCP 不会自动删除。
 - 无 MCP 的 Agent：使用下方 CLI。可把本包的 [SKILL.md](skills/ai-hub/SKILL.md) 交给可信客户端作为调度规则。
 - 无需打开网页。初次调用自动启动本地服务。手动查看用 `Start.cmd`，空闲时用 `Stop.cmd` 停止。
 
@@ -65,7 +69,17 @@ WorkBuddy 节点使用官方 CodeBuddy Code CLI，需要 Node.js 22+。运行 `n
 
 用 hub_status 查策略，hub_models 查目录，hub_preview 先预览。只有授权才用 hub_dispatch，参数为 kind、source、预览选中的 worker、model、budget、policyVersion 及相同的 effort、唯一 request_id。CLI 的 preview 和 dispatch 都从标准输入接收 UTF-8 JSON。相同客户端和 request_id 只对应第一笔任务，不要复用到不同任务。断开后用 hub_jobs 查最近 20 条、hub_result 查结果，或用 `.\AI-Hub.exe --client codex jobs` 和 `.\AI-Hub.exe --client codex result 17 25`（将 17 换成真实编号）。不自动补发。
 
-0.4 起，旧 Agent 需要补齐以上预览字段才能派单。默认经济档，指定 `"budget":"free"` 时没有已核实的限免就停止。只需一个任务不要凑批次。多个独立任务先用 `hub_batch_preview`，例如以下命令只预览，不发送正文：
+0.5.2 起，单次和批次派单均可给每项增加 `instruction`，由主控自行写清任务要求。预览只选类型，不传原文或要求。以下是派单内容片段，实际提交还要补齐预览路线及 request_id：
+
+```json
+{
+  "kind": "extract",
+  "instruction": "提取地点和温度，按温度从低到高返回 JSON 数组。字段为 name 与 celsius，温度为数字，未记录的地点排除。",
+  "source": "甲站 19℃，乙站未记录，丙站 12℃。"
+}
+```
+
+不要把指令混入 source。instruction 与 source 合计不超过 6000 字，省略要求时使用原模板，extract 默认只提取待办。默认经济档，指定 `"budget":"free"` 时没有已核实的限免就停止。只需一个任务不要凑批次。多个独立任务先用 `hub_batch_preview`，例如以下命令只预览，不发送正文：
 
 ```powershell
 '{"tasks":[{"kind":"summary"},{"kind":"proof"}]}' | .\AI-Hub.exe --client codex batch-preview

@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 use tiny_http::{Header, Request, Response, Server};
+mod activity;
 mod agent;
 mod fingerprint;
 mod health;
@@ -26,7 +27,7 @@ use routing::{Budget, Pricing};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const ADDR: &str = "127.0.0.1:19427";
-const IDS: [&str; 4] = ["codex", "grok", "doubao", "workbuddy"];
+const IDS: [&str; 5] = ["codex", "grok", "doubao", "workbuddy", "antigravity"];
 const KINDS: [&str; 7] = [
     "summary",
     "extract",
@@ -61,6 +62,10 @@ struct Estimate {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default, rename = "codexTrial")]
+    codex_trial: bool,
+    #[serde(default, rename = "antigravityAuto")]
+    antigravity_auto: bool,
     #[serde(default = "default_controller")]
     controller: String,
     #[serde(default, rename = "controllerModel")]
@@ -90,6 +95,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             controller: default_controller(),
+            codex_trial: false,
+            antigravity_auto: false,
             controller_model: String::new(),
             pricing: Pricing::default(),
             version: 0,
@@ -107,7 +114,22 @@ impl Default for Config {
     }
 }
 impl Config {
+    fn upgrade(&mut self) {
+        // Pre-0.5.3 policies have no Antigravity entries. Preserve all previous choices.
+        let id = "antigravity";
+        if !self.caps.contains_key(id) && !self.enabled.contains_key(id) {
+            self.caps.insert(id.into(), 10);
+            self.enabled.insert(id.into(), true);
+            self.models
+                .insert(id.into(), providers::default_model(id).into());
+        }
+    }
     fn portable(&mut self) {
+        self.codex_trial = false;
+        self.antigravity_auto = false;
+        if self.preferred.as_deref() == Some("antigravity") {
+            self.preferred = None;
+        }
         self.version = 0;
         self.manual.clear();
         self.pricing.portable();
@@ -162,12 +184,17 @@ struct Job {
     #[serde(default)]
     expected: Option<String>,
     kind: String,
+    #[serde(default)]
+    instruction: String,
     source: String,
     worker: String,
     #[serde(default)]
     confirm: bool,
 }
 impl Job {
+    fn input_len(&self) -> usize {
+        self.instruction.chars().count() + self.source.chars().count()
+    }
     fn engineering(&self) -> bool {
         KINDS[4..].contains(&self.kind.as_str())
     }
@@ -185,6 +212,17 @@ struct Hub {
 }
 type Shared = Arc<Mutex<Hub>>;
 impl Hub {
+    fn trial(&self) -> bool {
+        self.config.codex_trial && self.controller() == "codex"
+    }
+    fn trial_worker(&self, id: &str) -> bool {
+        // Unknown billing data must not silently authorize overage.
+        id != "grok"
+            || matches!(
+                self.probes[id]["billing"].as_str(),
+                Some("disabled" | "off")
+            )
+    }
     fn open(db: Connection) -> Result<Self> {
         db.execute_batch("CREATE TABLE IF NOT EXISTS snapshots(at INTEGER PRIMARY KEY, quota REAL, resets INTEGER, cost INTEGER);
         CREATE TABLE IF NOT EXISTS requests(client TEXT,request_id TEXT,job INTEGER UNIQUE,PRIMARY KEY(client,request_id));
@@ -194,19 +232,23 @@ impl Hub {
             id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT UNIQUE, day TEXT NOT NULL, at INTEGER NOT NULL,
             title TEXT NOT NULL, reflection TEXT, rating TEXT, revision INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS decisions(job INTEGER PRIMARY KEY,estimate REAL,data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS activity(
+            id INTEGER PRIMARY KEY, at INTEGER NOT NULL, event TEXT NOT NULL, controller TEXT NOT NULL,
+            kind TEXT NOT NULL, worker TEXT, model TEXT, reason TEXT NOT NULL, job INTEGER UNIQUE);
         CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,data TEXT);
         CREATE TABLE IF NOT EXISTS runs(job INTEGER PRIMARY KEY, model TEXT NOT NULL, label TEXT NOT NULL, effort TEXT, proof TEXT);
         CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY,day TEXT,time INTEGER,origin TEXT,worker TEXT,kind TEXT,size INTEGER,state TEXT,result TEXT,elapsed INTEGER,tokens INTEGER);
         CREATE INDEX IF NOT EXISTS jobs_day_worker ON jobs(day,worker);
         UPDATE jobs SET state='failed',result='服务中断，未自动重试' WHERE state='running'")?;
         scores::migrate(&db)?;
-        let config = match db.query_row("SELECT data FROM settings WHERE id=1", [], |r| {
+        let mut config = match db.query_row("SELECT data FROM settings WHERE id=1", [], |r| {
             r.get::<_, String>(0)
         }) {
             Ok(s) => serde_json::from_str::<Config>(&s)?,
             Err(rusqlite::Error::QueryReturnedNoRows) => Config::default(),
             Err(e) => return Err(e.into()),
         };
+        config.upgrade();
         if !config.valid() {
             return Err("本地策略异常，服务未启动".into());
         }
@@ -315,6 +357,13 @@ impl Hub {
     }
     fn info(&self, id: &str) -> Value {
         let mut v = self.probes.get(id).cloned().unwrap_or_else(|| json!({}));
+        if id == "antigravity" {
+            v["manualOnly"] = json!(!self.config.antigravity_auto);
+            v["verified"] = json!(self.db.query_row(
+                "SELECT state='done' FROM jobs JOIN runs ON runs.job=jobs.id WHERE worker=? AND model=? AND state!='running' ORDER BY jobs.id DESC LIMIT 1",
+                params![id, self.config.models[id]], |r| r.get::<_,bool>(0)
+            ).unwrap_or(false));
+        }
         if id == "workbuddy" && v["transport"] == "codebuddy-cli" {
             v["verified"] = json!(self.verified_model(&self.config.models[id]));
             v["creditsToday"]=json!(self.db.query_row("SELECT sum(credits) FROM codebuddy_usage JOIN jobs ON jobs.id=codebuddy_usage.job WHERE day=?", [today()],|r| r.get::<_,Option<f64>>(0)).unwrap_or(None));
@@ -355,7 +404,7 @@ impl Hub {
         }
         match v["left"].as_f64() {
             Some(n) => n > self.config.reserve as f64,
-            None => manual_confirmation && id != "grok",
+            None => manual_confirmation && !matches!(id, "grok" | "antigravity"),
         }
     }
     fn credits_allowed(&self, id: &str, model: &str) -> bool {
@@ -418,10 +467,11 @@ impl Hub {
         }
         Ok(())
     }
-    fn sample_job(engineering: bool) -> Job {
+    fn sample_job(kind: &str) -> Job {
         Job {
             worker: "auto".into(),
-            kind: if engineering { "tests" } else { "summary" }.into(),
+            kind: kind.into(),
+            instruction: String::new(),
             source: String::new(),
             effort: String::new(),
             model: None,
@@ -432,10 +482,13 @@ impl Hub {
         }
     }
     fn auto(&self, engineering: bool) -> Option<&'static str> {
+        self.suggest(if engineering { "tests" } else { "summary" }, false)
+    }
+    fn suggest(&self, kind: &str, agent: bool) -> Option<&'static str> {
         if self.count().ok()? >= self.config.daily {
             return None;
         }
-        let plan = self.plan(&Self::sample_job(engineering), false, &[]).ok()?;
+        let plan = self.plan(&Self::sample_job(kind), agent, &[]).ok()?;
         IDS.iter().copied().find(|id| *id == plan.worker)
     }
     fn state(&self) -> Result<Value> {
@@ -481,9 +534,9 @@ impl Hub {
         }
         if !KINDS.contains(&job.kind.as_str())
             || job.source.trim().is_empty()
-            || job.source.chars().count() > 6000
+            || job.input_len() > 6000
         {
-            return Err("仅接受限定任务，输入限 1 至 6000 字".into());
+            return Err("仅接受限定任务，原文不能为空，任务要求和原文合计最多 6000 字".into());
         }
         if job.engineering() && !providers::engineering_ready() {
             return Err("未检测到 Node.js，无法归档工程候选".into());
@@ -583,6 +636,9 @@ fn submit(
     if let Some(client) = origin.strip_prefix("Agent:") {
         h.check_controller(client, controller_model)?;
         h.check_catalog(&h.config)?;
+        if h.trial() && items.len() != 1 {
+            return Err("Codex 经济试派每次只允许一单".into());
+        }
     }
     if h.count()? + items.len() as u32 > h.config.daily {
         return Err("超过今日派单上限".into());
@@ -625,6 +681,9 @@ fn submit(
     }
     let plans: Vec<_> = plans.into_iter().flatten().collect();
     if preview {
+        for plan in &plans {
+            activity::route(&h.db, plan, None)?;
+        }
         return Ok(plans.iter().map(|p| p.preview()).collect());
     }
     let mut replies = vec![];
@@ -633,7 +692,7 @@ fn submit(
     for ((mut job, req), plan) in items.into_iter().zip(plans) {
         let id = &plan.worker;
         tx.execute("INSERT INTO jobs(day,time,origin,worker,kind,size,state,result,elapsed) VALUES(?,?,?,?,?,?,'running','',0)",
-            params![today(),now(),origin,id,job.kind,job.source.chars().count()])?;
+            params![today(),now(),origin,id,job.kind,job.input_len()])?;
         let key = tx.last_insert_rowid();
         if let Some(ref k) = req {
             tx.execute(
@@ -649,6 +708,9 @@ fn submit(
             "INSERT INTO decisions(job,estimate,data) VALUES(?,?,?)",
             params![key, plan.estimate, serde_json::to_string(&plan)?],
         )?;
+        if agent {
+            activity::route(&tx, &plan, Some(key))?;
+        }
         replies.push(json!({"id":key,"worker":id,"model":plan.model,"request_id":req,"state":"running","reused":false,"decision":plan}));
         job.model = Some(plan.model.clone());
         job.effort = plan.effort.clone();
@@ -658,7 +720,9 @@ fn submit(
     h.busy = true;
     drop(h);
     thread::spawn(move || {
-        let sync = work.iter().any(|(_, _, p)| p.worker == "grok");
+        let sync = work
+            .iter()
+            .any(|(_, _, p)| matches!(p.worker.as_str(), "grok" | "antigravity"));
         thread::scope(|scope| {
             for (key, job, plan) in work {
                 let h = hub.clone();
@@ -690,6 +754,7 @@ fn run_job(hub: Shared, key: i64, job: Job, plan: routing::Plan) {
             if !h.eligible(&worker, consent)
                 || (model == routing::FREE && !h.free_active())
                 || (worker == "grok" && !h.config.pricing.grok_guard(&h.probes["grok"]))
+                || (plan.trial && !h.trial_worker(&worker))
             {
                 return Err("派单前复查未通过，未发送正文".into());
             }
@@ -704,7 +769,7 @@ fn run_job(hub: Shared, key: i64, job: Job, plan: routing::Plan) {
                 h.config = next;
             }
         }
-        executor::execute(&worker, &job.kind, &job.source, &model, &job.effort)
+        executor::execute(&worker, &job, &model)
     })();
     let mut proof = None;
     let usage = attempt
@@ -774,8 +839,8 @@ fn run_job(hub: Shared, key: i64, job: Job, plan: routing::Plan) {
     {
         eprintln!("结果保存失败")
     }
-    if worker == "grok" {
-        h.probes["grok"]["checked"] = json!(0);
+    if matches!(worker.as_str(), "grok" | "antigravity") {
+        h.probes[&worker]["checked"] = json!(0);
     }
     if model == routing::FREE && (usage != Some(Some(0.)) || state != "done") {
         if usage.flatten().is_none() {
@@ -812,6 +877,7 @@ fn api(hub: Shared, path: &str, body: &str) -> Result<Value> {
         "/api/connection" => Ok(agent::connection()),
         "/api/state" => hub.lock().unwrap().state(),
         "/api/analytics" => hub.lock().unwrap().analytics(),
+        "/api/activity" => activity::recent(&hub.lock().unwrap().db),
         "/api/scores" => hub.lock().unwrap().scores(
             serde_json::from_str::<Value>(body)?["days"]
                 .as_i64()
@@ -917,6 +983,10 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
             include_str!("../static/workbuddy-color.svg"),
         ),
         "/grok.svg" => ("image/svg+xml", include_str!("../static/grok.svg")),
+        "/antigravity.svg" => (
+            "image/svg+xml",
+            include_str!("../static/antigravity-color.svg"),
+        ),
         _ => return None,
     })
 }

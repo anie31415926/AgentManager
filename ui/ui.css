@@ -276,7 +276,7 @@ footer button svg {
 .stats,
 .middle {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 16px;
 }
 .panel,
@@ -304,6 +304,13 @@ footer button svg {
 .stat .brand {
   font-size: 17px;
   font-weight: 640;
+}
+.stat .split {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.antigravity .meter div {
+  background: #4285f4;
 }
 .status,
 .state {
@@ -418,7 +425,7 @@ footer button svg {
   align-items: center;
 }
 .net {
-  height: 210px;
+  height: 260px;
   position: relative;
 }
 .wires {
@@ -572,6 +579,43 @@ footer button svg {
   font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
+}
+.recordModes {
+  width: min(240px, 100%);
+  grid-template-columns: 1fr 1fr;
+  background: #e6ecef;
+}
+.decisionRow {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 132px 168px minmax(0, 1fr) auto;
+  padding: 15px 21px;
+  gap: 14px;
+  font-size: 13px;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.decisionRow small {
+  display: block;
+  margin-top: 5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.decisionRow .status {
+  display: inline-flex;
+}
+@media (max-width: 760px) {
+  .decisionRow {
+    grid-template-columns: 1fr 1fr;
+    padding: 14px;
+    gap: 8px;
+  }
+  .decisionDetail {
+    grid-column: 1 / -1;
+  }
+  .decisionRow .link {
+    justify-self: start;
+  }
 }
 .modes .picked {
   background: white;
@@ -800,6 +844,15 @@ td .brand svg {
 .settings h2 {
   margin-bottom: 6px;
 }
+.trialNote {
+  display: block;
+  margin-top: 5px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.settings .switch {
+  flex-shrink: 0;
+}
 input,
 textarea,
 select {
@@ -932,6 +985,26 @@ pre {
     padding: 0 24px;
   }
 }
+@media (max-width: 1480px) {
+  .stats {
+    gap: 10px;
+  }
+  .stats .stat {
+    padding-inline: 12px;
+  }
+  .stats .brand {
+    font-size: 14px;
+    gap: 5px;
+  }
+  .stats .brand img {
+    width: 22px;
+    height: 22px;
+  }
+  .stat .status {
+    font-size: 11px;
+    gap: 3px;
+  }
+}
 @media (max-width: 1350px) {
   :root {
     --side: 184px;
@@ -1004,6 +1077,9 @@ pre {
 @media (max-width: 960px) {
   .stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .stat.codex {
+    grid-column: 1 / -1;
   }
   .middle {
     grid-template-columns: minmax(0, 1fr);
@@ -1432,11 +1508,14 @@ pre {
 }
 @media (max-width: 740px) {
   .providers {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     padding: 0 12px;
     justify-content: space-between;
     gap: 5px;
   }
   .providers button {
+    height: 44px;
     font-size: 12px;
     gap: 4px;
   }
